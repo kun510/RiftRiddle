@@ -14,6 +14,7 @@ const gameModeLabels = {
   emoji: 'Emoji',
   splash: 'Splash',
   ability: 'Kỹ năng',
+  draft: 'Đấu đội BO5',
 };
 const clueStatusIndicators = {
   correct: ['✓', 'Đúng'],
@@ -24,6 +25,9 @@ const clueStatusIndicators = {
   lower: ['↓', 'Mục tiêu có năm ra mắt thấp hơn'],
 };
 let champions = [];
+let championById = new Map();
+let items = [];
+let itemById = new Map();
 let roomState = null;
 let toastTimer;
 let timerInterval;
@@ -210,21 +214,21 @@ function setPickerOpen(wrapper, isOpen) {
   if (!isOpen) input.removeAttribute('aria-activedescendant');
 }
 
-function renderChampionSuggestions(input, list, activeIndex = -1) {
+function renderChampionSuggestions(input, list, activeIndex = -1, excluded = null) {
   input.removeAttribute('aria-activedescendant');
   const query = input.value.trim().toLocaleLowerCase();
   const matchingChampions = champions
     .filter((champion) => `${champion.name} ${champion.title} ${(champion.tags ?? []).join(' ')}`
       .toLocaleLowerCase()
       .includes(query));
-  const alreadyGuessedIds = new Set(roomState?.log.map((entry) => entry.championId).filter(Boolean));
+  const excludedIds = excluded?.ids ?? new Set(roomState?.log.map((entry) => entry.championId).filter(Boolean));
   const matches = matchingChampions
-    .filter((champion) => !alreadyGuessedIds.has(champion.id))
+    .filter((champion) => !excludedIds.has(champion.id))
     .slice(0, 8);
 
   if (!matches.length) {
     const message = matchingChampions.length
-      ? 'Tướng này đã được đoán trong ván đấu.'
+      ? excluded?.message ?? 'Tướng này đã được đoán trong ván đấu.'
       : 'Không tìm thấy tướng phù hợp.';
     list.innerHTML = `<div class="champion-empty">${message}</div>`;
     input.removeAttribute('aria-activedescendant');
@@ -242,7 +246,7 @@ function renderChampionSuggestions(input, list, activeIndex = -1) {
   return matches;
 }
 
-function setupChampionPicker(inputId, onSelect) {
+function setupChampionPicker(inputId, onSelect, getExcluded = () => null) {
   const input = document.querySelector(`#${inputId}`);
   if (!input) return;
   const wrapper = input.closest('.champion-picker');
@@ -251,7 +255,7 @@ function setupChampionPicker(inputId, onSelect) {
   let activeIndex = -1;
 
   const open = () => {
-    matches = renderChampionSuggestions(input, list, activeIndex);
+    matches = renderChampionSuggestions(input, list, activeIndex, getExcluded());
     setPickerOpen(wrapper, true);
   };
   const choose = (champion) => {
@@ -286,7 +290,7 @@ function setupChampionPicker(inputId, onSelect) {
       activeIndex = activeIndex < 0
         ? direction > 0 ? 0 : matches.length - 1
         : (activeIndex + direction + matches.length) % matches.length;
-      matches = renderChampionSuggestions(input, list, activeIndex);
+      matches = renderChampionSuggestions(input, list, activeIndex, getExcluded());
       return;
     }
     if (event.key === 'Enter' && !list.hidden) {
@@ -346,7 +350,7 @@ function renderMatchHistory() {
     const playedAt = new Date(match.playedAt).toLocaleString('vi-VN');
     return `<article class="match-history-entry">
       <span>Trận ${match.matchNumber} · ${escapeHtml(gameModeLabels[match.gameMode] ?? match.gameMode)} · ${playedAt}</span>
-      <strong>${scores} · ${escapeHtml(match.winnerName)} +1</strong>
+      <strong>${scores} · ${escapeHtml(match.winnerName)} +1${match.detail ? ` (${escapeHtml(match.detail)})` : ''}</strong>
     </article>`;
   }).join('');
   return `<div class="history-head"><h3>Lịch sử trận</h3><span class="guess-count">${history.length} TRẬN</span></div>
@@ -467,6 +471,7 @@ function renderRoom() {
   }
   const opponent = roomState.players.find((player) => !player.isSelf);
   const isClassic = roomState.gameMode === 'classic';
+  const isDraft = roomState.gameMode === 'draft';
   const isPlaying = roomState.phase === 'playing';
   const isMyTurn = isPlaying && roomState.turnPlayerId === self?.id;
   const winner = playerById(roomState.winnerId);
@@ -488,7 +493,9 @@ function renderRoom() {
         ? 'Đang bắt đầu ván đấu…'
         : isClassic
           ? 'Cả hai người chơi cần chọn tướng riêng và sẵn sàng.'
-          : 'Cả hai người chơi cần sẵn sàng; máy sẽ chọn một tướng chung.';
+          : isDraft
+            ? 'Cả hai người chơi sẵn sàng để bắt đầu cấm/chọn Game 1.'
+            : 'Cả hai người chơi cần sẵn sàng; máy sẽ chọn một tướng chung.';
     const readyButton = `<button id="ready-button" class="button ${self?.ready ? 'button-secondary' : 'button-primary'} ready-button" ${roomState.players.length < 2 || (isClassic && !self?.ownChampion) ? 'disabled' : ''}>${readyLabel}</button>`;
     const lobbyControls = isClassic
       ? `<div class="champion-select-row">
@@ -498,10 +505,12 @@ function renderRoom() {
           </div>
           ${readyButton}
         </div>`
-      : `<p class="lobby-mode-note">Hai người sẽ lần lượt đoán cùng một vị tướng do máy chọn ngẫu nhiên.</p>${readyButton}`;
+      : isDraft
+        ? `<p class="lobby-mode-note">BO5, ai thắng 3 game trước sẽ thắng. Mỗi game cấm/chọn theo thể thức CKTG (Fearless: tướng đã chọn không được chọn lại), sau đó xếp vị trí, chọn trang bị riêng và xem hai đội đánh nhau. Kết quả tính từ chất tướng, kỹ năng, chỉ số, trang bị… không có may rủi.</p>${readyButton}`
+        : `<p class="lobby-mode-note">Hai người sẽ lần lượt đoán cùng một vị tướng do máy chọn ngẫu nhiên.</p>${readyButton}`;
     mainContent = `<section class="lobby-pick">
       <h3>${isClassic ? 'Chọn tướng bí mật' : 'Sẵn sàng bắt đầu'}</h3>
-      <p>${isClassic ? 'Đối thủ sẽ đoán tướng này. Lựa chọn chỉ hiển thị với bạn cho đến khi ván kết thúc.' : `Mode ${escapeHtml(gameModeLabel)} không cần chọn tướng bí mật.`}</p>
+      <p>${isClassic ? 'Đối thủ sẽ đoán tướng này. Lựa chọn chỉ hiển thị với bạn cho đến khi ván kết thúc.' : isDraft ? 'Đấu đội 5v5 theo loạt BO5.' : `Mode ${escapeHtml(gameModeLabel)} không cần chọn tướng bí mật.`}</p>
       <div class="mode-setting">
         <label class="field-label" for="lobby-game-mode">CHẾ ĐỘ CHƠI</label>
         <select id="lobby-game-mode" class="text-input game-mode-select">${lobbyModeOptions}</select>
@@ -510,6 +519,8 @@ function renderRoom() {
       ${lobbyControls}
       <div class="lobby-wait">${waitText}</div>
     </section>`;
+  } else if (isDraft) {
+    mainContent = renderDraftMain();
   } else if (isPlaying) {
     const currentPlayer = playerById(roomState.turnPlayerId);
     const turnPrompt = isClassic ? 'Hãy đoán tướng của đối thủ.' : 'Hãy đoán tướng bí mật.';
@@ -561,17 +572,24 @@ function renderRoom() {
   }
 
   roomScreen.innerHTML = `<header class="room-head">
-      <div><p class="room-caption">BÀN ĐẤU RIÊNG · ${roomState.players.length}/2 NGƯỜI</p><h1 class="room-title">${roomState.phase === 'lobby' ? 'Chuẩn bị vào trận' : roomState.phase === 'playing' ? 'Ván đấu đang diễn ra' : 'Kết thúc ván đấu'}</h1></div>
+      <div><p class="room-caption">BÀN ĐẤU RIÊNG · ${roomState.players.length}/2 NGƯỜI</p><h1 class="room-title">${{
+        lobby: 'Chuẩn bị vào trận',
+        playing: 'Ván đấu đang diễn ra',
+        drafting: 'Cấm / chọn tướng',
+        loadout: 'Xếp vị trí & trang bị',
+        battle: 'Trận đấu đang diễn ra',
+        intermission: 'Nghỉ giữa các game',
+      }[roomState.phase] ?? 'Kết thúc ván đấu'}</h1></div>
       <div class="room-code-box"><div><small>MÃ PHÒNG · GỬI CHO BẠN</small><span class="room-code">${escapeHtml(roomState.code)}</span></div><button id="copy-code" class="copy-button">Sao chép</button><button id="leave-room" class="copy-button" type="button">Rời phòng</button></div>
     </header>
     <div class="room-grid">
       <section class="panel game-panel">
         <div class="section-kicker">NGƯỜI CHƠI · MODE ${escapeHtml(gameModeLabel.toLocaleUpperCase())}</div>
-        <div class="players-row">${playerCard(self, roomState.turnPlayerId === self?.id, isPlaying)}<span class="versus">VS</span>${playerCard(opponent, roomState.turnPlayerId === opponent?.id, isPlaying)}</div>
+        <div class="players-row">${playerCard(self, roomState.turnPlayerId === self?.id, isPlaying || roomState.phase === 'drafting')}<span class="versus">VS</span>${playerCard(opponent, roomState.turnPlayerId === opponent?.id, isPlaying || roomState.phase === 'drafting')}</div>
         ${modeHintMarkup}
         ${mainContent}
-        <div class="history-head"><h3>Lịch sử đoán</h3><span class="guess-count">${roomState.log.length} LƯỢT</span></div>
-        <div class="history-list">${renderLog()}</div>
+        ${isDraft ? renderSeriesGames(roomState.series) : `<div class="history-head"><h3>Lịch sử đoán</h3><span class="guess-count">${roomState.log.length} LƯỢT</span></div>
+        <div class="history-list">${renderLog()}</div>`}
         ${renderMatchHistory()}
       </section>
       <aside class="side-stack">
@@ -611,7 +629,9 @@ function renderRoom() {
   });
   renderChatMessages();
   setupChat();
-  if (isPlaying) {
+  if (isDraft && roomState.phase !== 'lobby') {
+    setupDraftControls();
+  } else if (isPlaying) {
     const guessInput = document.querySelector('#guess-champion');
     setupChampionPicker('guess-champion', () => {});
     guessInput.addEventListener('keydown', (event) => {
@@ -691,6 +711,302 @@ function renderRoom() {
   });
 }
 
+// ---------- Team battle (BO5 · Worlds draft · Hard Fearless) ----------
+const LANES = ['top', 'jungle', 'mid', 'bottom', 'support'];
+const LANE_LABELS = { top: 'Top', jungle: 'Rừng', mid: 'Mid', bottom: 'AD', support: 'Hỗ trợ' };
+const SIDE_LABELS = { blue: 'Xanh', red: 'Đỏ' };
+const openBattleDetails = new Set();
+let pendingDraftChampionId = null;
+
+const championName = (id) => championById.get(id)?.name ?? id;
+const itemName = (id) => itemById.get(id)?.name ?? 'Máy tự chọn';
+
+function draftSlots(ids, total) {
+  return Array.from({ length: total }, (_, index) => ids[index]
+    ? `<li>${escapeHtml(championName(ids[index]))}</li>`
+    : '<li class="draft-slot-empty">—</li>').join('');
+}
+
+function draftBoard(game) {
+  const current = game.draft.current;
+  const column = (side) => {
+    const active = current?.side === side;
+    const owner = game[side];
+    return `<section class="draft-side draft-side-${side}${active ? ' active' : ''}">
+      <h4>${escapeHtml(SIDE_LABELS[side])} · ${escapeHtml(owner.name)}${game.mySide === side ? ' (bạn)' : ''}</h4>
+      <div class="draft-label">CẤM</div><ol class="draft-list draft-bans">${draftSlots(game.draft.bans[side], 5)}</ol>
+      <div class="draft-label">CHỌN</div><ol class="draft-list draft-picks">${draftSlots(game.draft.picks[side], 5)}</ol>
+    </section>`;
+  };
+  return `<div class="draft-board">${column('blue')}${column('red')}</div>`;
+}
+
+function seriesHeader(series) {
+  const game = series.current;
+  if (!game) return '';
+  return `<div class="series-bar">
+    <span>BO${series.bestOf} · GAME ${game.number} · FEARLESS</span>
+    <strong>${escapeHtml(game.blue.name)} ${game.blue.wins} – ${game.red.wins} ${escapeHtml(game.red.name)}</strong>
+    <span>Xanh: ${escapeHtml(game.blue.name)} · Đỏ: ${escapeHtml(game.red.name)}</span>
+  </div>`;
+}
+
+function timerMarkup() {
+  return roomState.timerSeconds
+    ? '<span class="turn-timer" id="turn-timer" aria-label="Thời gian còn lại"></span>'
+    : '<span class="turn-timer">⏱ Không giới hạn</span>';
+}
+
+function renderDrafting(series) {
+  const game = series.current;
+  const current = game.draft.current;
+  const isMyTurn = current && game.mySide === current.side;
+  const actionLabel = current?.action === 'ban' ? 'cấm' : 'chọn';
+  const waitingFor = current ? game[current.side].name : '';
+  const locked = series.locked.map(championName);
+  return `${seriesHeader(series)}
+    <div class="turn-banner ${isMyTurn ? '' : 'waiting'}"><span class="turn-indicator"></span><span class="turn-banner-message">${isMyTurn
+      ? `<strong>Đến lượt bạn.</strong> Hãy ${actionLabel} một tướng (lượt ${current.index + 1}/20).`
+      : `Đang chờ ${escapeHtml(waitingFor)} ${actionLabel} tướng (lượt ${(current?.index ?? 19) + 1}/20).`}</span>${timerMarkup()}</div>
+    ${draftBoard(game)}
+    <section class="guess-area">
+      <h3>${current?.action === 'ban' ? 'Cấm tướng' : 'Chọn tướng'}</h3>
+      <p>Thể thức CKTG: cấm 3 → chọn 3 → cấm 2 → chọn 2. Chọn xong mới xếp tướng vào vị trí. Hết giờ máy sẽ ${actionLabel} ngẫu nhiên.</p>
+      <div class="champion-select-row">
+        <div class="champion-picker">
+          <input id="draft-champion" class="text-input" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="draft-champion-list" placeholder="Nhập tên tướng..." autocomplete="off" ${isMyTurn ? '' : 'disabled'}>
+          <div id="draft-champion-list" class="champion-suggestions" role="listbox" hidden></div>
+        </div>
+        <button id="draft-confirm" class="button button-primary" ${isMyTurn ? '' : 'disabled'}>${current?.action === 'ban' ? 'Cấm' : 'Chọn'} <span>→</span></button>
+      </div>
+      ${locked.length ? `<p class="draft-locked"><strong>Đã khoá (Fearless):</strong> ${locked.map(escapeHtml).join(', ')}</p>` : ''}
+    </section>`;
+}
+
+function itemOptions(selectedId) {
+  const option = (item) => `<option value="${escapeHtml(item.id)}" ${item.id === selectedId ? 'selected' : ''}>${escapeHtml(item.name)} · ${item.cost}g</option>`;
+  return `<option value="" ${selectedId ? '' : 'selected'}>— Máy tự chọn —</option>
+    <optgroup label="Giày">${items.filter((item) => item.boots).map(option).join('')}</optgroup>
+    <optgroup label="Trang bị">${items.filter((item) => !item.boots).map(option).join('')}</optgroup>`;
+}
+
+function renderLoadout(series) {
+  const game = series.current;
+  const loadout = game.loadout;
+  const self = roomState.players.find((player) => player.isSelf);
+  const opponent = roomState.players.find((player) => !player.isSelf);
+  if (!loadout || !game.mySide) return `${seriesHeader(series)}<p class="lobby-wait">Đang chuẩn bị trang bị…</p>`;
+  const myPicks = game.draft.picks[game.mySide];
+  const enemyPicks = game.draft.picks[game.mySide === 'blue' ? 'red' : 'blue'];
+  const laneRows = LANES.map((lane) => `<label class="loadout-lane">
+      <span>${LANE_LABELS[lane]}</span>
+      <select class="text-input" data-lane="${lane}" ${self?.ready ? 'disabled' : ''}>${myPicks.map((id) => `<option value="${escapeHtml(id)}" ${loadout.lanes[lane] === id ? 'selected' : ''}>${escapeHtml(championName(id))}</option>`).join('')}</select>
+    </label>`).join('');
+  const champions = LANES.map((lane) => {
+    const championId = loadout.lanes[lane];
+    const build = loadout.items[championId] ?? [];
+    const slots = build.map((itemId, index) => {
+      const item = itemById.get(itemId);
+      return `<label class="loadout-slot" title="${escapeHtml(item ? `${item.stats}${item.passive ? ` — ${item.passive}` : ''}` : 'Để trống: máy chọn món hợp lý theo tướng và đội đối thủ')}">
+        <span>Món ${index + 1}</span>
+        <select class="text-input" data-champion="${escapeHtml(championId)}" data-slot="${index}" ${self?.ready ? 'disabled' : ''}>${itemOptions(itemId)}</select>
+        <small>${escapeHtml(item?.stats ?? 'Máy chọn khi vào trận')}</small>
+      </label>`;
+    }).join('');
+    return `<article class="loadout-champion"><h4>${LANE_LABELS[lane]} · ${escapeHtml(championName(championId))}</h4><div class="loadout-slots">${slots}</div></article>`;
+  }).join('');
+  return `${seriesHeader(series)}
+    <section class="lobby-pick loadout">
+      <h3>Xếp vị trí &amp; trang bị (chỉ bạn thấy)</h3>
+      <p>Đội đối thủ: <strong>${enemyPicks.map((id) => escapeHtml(championName(id))).join(', ')}</strong>. Máy đã gợi ý sẵn theo tướng và đội đối thủ; đổi ô nào tuỳ bạn, chọn "Máy tự chọn" để máy điền. Trang bị mua theo thứ tự Món 1 → Món 6 khi đủ vàng; tướng tự lên cấp trong trận.</p>
+      <div class="loadout-lanes">${laneRows}</div>
+      ${champions}
+      <div class="loadout-actions">
+        <button id="loadout-auto" class="button button-secondary" type="button" ${self?.ready ? 'disabled' : ''}>Để máy tự chọn tất cả</button>
+        <button id="loadout-ready" class="button ${self?.ready ? 'button-secondary' : 'button-primary'}" type="button">${self?.ready ? 'Hủy sẵn sàng' : 'Sẵn sàng vào trận'}</button>
+      </div>
+      <div class="lobby-wait">${opponent?.ready ? `${escapeHtml(opponent.name)} đã sẵn sàng.` : `${escapeHtml(opponent?.name ?? 'Đối thủ')} đang chuẩn bị trang bị…`}</div>
+    </section>`;
+}
+
+function teamSheet(team, side) {
+  return `<section class="team-sheet team-sheet-${side}">
+    <h4>${escapeHtml(SIDE_LABELS[side])} · ${escapeHtml(team.name)}</h4>
+    ${LANES.map((lane) => {
+      const championId = team.lanes[lane];
+      return `<div class="team-sheet-row"><span>${LANE_LABELS[lane]}</span><strong>${escapeHtml(championName(championId))}</strong><small>${(team.items[championId] ?? []).map((id) => escapeHtml(itemName(id))).join(' · ')}</small></div>`;
+    }).join('')}
+  </section>`;
+}
+
+function battleEvent(event, index, gameNumber) {
+  if (event.kind === 'note') {
+    return `<div class="battle-note"><span class="battle-time">${escapeHtml(event.time)}</span><span>${escapeHtml(event.outcome)}</span></div>`;
+  }
+  const key = `${gameNumber}:${index}`;
+  const winnerClass = event.winner ? ` battle-event-${event.winner}` : '';
+  const groups = event.groups?.length
+    ? `<details class="battle-details" data-key="${escapeHtml(key)}" ${openBattleDetails.has(key) ? 'open' : ''}>
+        <summary>Phân tích 13 nhóm (điểm dương nghiêng về Xanh)</summary>
+        <table><thead><tr><th>Nhóm</th><th>Trọng số</th><th>Điểm</th><th>Lý do</th></tr></thead><tbody>
+        ${event.groups.map((group) => `<tr><td>${escapeHtml(group.label)}</td><td>${group.weight}%</td><td class="${group.score > 0 ? 'score-blue' : group.score < 0 ? 'score-red' : ''}">${group.score > 0 ? '+' : ''}${group.score.toFixed(2)}</td><td>${escapeHtml(group.why)}</td></tr>`).join('')}
+        </tbody></table>
+      </details>`
+    : '';
+  return `<article class="battle-event${winnerClass}">
+    <div class="battle-event-head"><span class="battle-time">${escapeHtml(event.time)}</span><strong>${escapeHtml(event.title)}</strong><span class="battle-score">Hạ gục ${event.kills.blue}–${event.kills.red} · Trụ ${event.towers.blue}–${event.towers.red} · Vàng ${(event.gold.blue / 1000).toFixed(1)}k–${(event.gold.red / 1000).toFixed(1)}k</span></div>
+    ${event.matchup ? `<div class="battle-matchup">${escapeHtml(event.matchup)}</div>` : ''}
+    <p class="battle-outcome">${escapeHtml(event.outcome)}</p>
+    ${event.reasons?.length ? `<ul class="battle-reasons">${event.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join('')}</ul>` : ''}
+    ${event.curveText ? `<p class="battle-curve">Theo cấp: ${escapeHtml(event.curveText)}</p>` : ''}
+    ${groups}
+  </article>`;
+}
+
+function renderBattle(series) {
+  const game = series.current;
+  const battle = game.battle;
+  if (!battle) return seriesHeader(series);
+  const self = roomState.players.find((player) => player.isSelf);
+  const opponent = roomState.players.find((player) => !player.isSelf);
+  const events = battle.events.map((event, index) => battleEvent(event, index, game.number)).reverse().join('');
+  let resultBlock = '';
+  if (battle.result) {
+    const winnerSide = battle.result.winner;
+    const winner = game[winnerSide];
+    resultBlock = `<div class="result-banner">
+      <h2>${escapeHtml(winner.name)} (${SIDE_LABELS[winnerSide]}) thắng Game ${game.number}!</h2>
+      <p>Thời lượng ${escapeHtml(battle.result.duration)} · Hạ gục ${battle.result.kills.blue}–${battle.result.kills.red}</p>`;
+    if (roomState.phase === 'finished') {
+      const champion = roomState.players.find((player) => player.id === roomState.winnerId);
+      resultBlock += `<p><strong>${escapeHtml(champion?.name ?? winner.name)} thắng chung cuộc ${Math.max(game.blue.wins, game.red.wins)}–${Math.min(game.blue.wins, game.red.wins)}.</strong></p>
+        <button id="rematch-button" class="button button-primary rematch-button">Chơi BO5 mới</button>`;
+    } else if (roomState.phase === 'intermission') {
+      resultBlock += `<p>Game tiếp theo: người thua game này được làm bên Xanh (chọn trước). Tướng đã chọn sẽ bị khoá (Fearless).</p>
+        <button id="next-game" class="button ${self?.ready ? 'button-secondary' : 'button-primary'} rematch-button">${self?.ready ? 'Hủy sẵn sàng' : 'Sẵn sàng game tiếp theo'}</button>
+        <p class="lobby-wait">${opponent?.ready ? `${escapeHtml(opponent.name)} đã sẵn sàng.` : `Đang chờ ${escapeHtml(opponent?.name ?? 'đối thủ')}…`}</p>`;
+    } else {
+      resultBlock += '<p class="lobby-wait">Đối thủ vẫn đang xem trận…</p>';
+    }
+    resultBlock += '</div>';
+  }
+  const progress = battle.complete || battle.skipped
+    ? ''
+    : `<div class="turn-banner"><span class="turn-indicator"></span><span class="turn-banner-message"><strong>Trận đấu đang diễn ra…</strong></span><button id="battle-skip" class="copy-button" type="button">Bỏ qua → xem kết quả</button></div>`;
+  return `${seriesHeader(series)}
+    ${resultBlock}
+    ${progress}
+    <div class="team-sheets">${teamSheet(battle.teams.blue, 'blue')}${teamSheet(battle.teams.red, 'red')}</div>
+    <div class="history-head"><h3>Diễn biến trận đấu</h3><span class="guess-count">${battle.events.filter((event) => event.kind !== 'note').length} SỰ KIỆN</span></div>
+    <div class="battle-timeline">${events || '<div class="empty-history">Trận đấu bắt đầu…</div>'}</div>`;
+}
+
+function renderSeriesGames(series) {
+  if (!series?.games.length) return '';
+  const rows = series.games.map((game) => {
+    const winner = game[game.winner];
+    const line = (team) => LANES.map((lane) => championName(team.lanes[lane])).join(', ');
+    return `<article class="match-history-entry">
+      <span>Game ${game.number} · ${escapeHtml(game.duration)} · Hạ gục ${game.kills.blue}–${game.kills.red}</span>
+      <strong>${escapeHtml(winner.name)} (${SIDE_LABELS[game.winner]}) thắng</strong>
+      <span>Xanh ${escapeHtml(game.blue.name)}: ${escapeHtml(line(game.blue))}</span>
+      <span>Đỏ ${escapeHtml(game.red.name)}: ${escapeHtml(line(game.red))}</span>
+    </article>`;
+  }).join('');
+  return `<div class="history-head"><h3>Các game trong loạt BO5</h3><span class="guess-count">${series.games.length} GAME</span></div><div class="match-history-list series-games">${rows}</div>`;
+}
+
+function renderDraftMain() {
+  const series = roomState.series;
+  if (!series?.current) return '<p class="lobby-wait">Đang tạo loạt BO5…</p>';
+  if (roomState.phase === 'drafting') return renderDrafting(series);
+  if (roomState.phase === 'loadout') return renderLoadout(series);
+  return renderBattle(series);
+}
+
+function currentLoadout() {
+  const loadout = roomState.series?.current?.loadout;
+  return loadout ? { lanes: { ...loadout.lanes }, items: Object.fromEntries(Object.entries(loadout.items).map(([id, build]) => [id, [...build]])) } : null;
+}
+
+function sendLoadout(loadout) {
+  socket.emit('draft:loadout', loadout, (response) => {
+    if (!response?.ok) {
+      showToast(response?.error ?? 'Không lưu được lựa chọn.');
+      renderRoom();
+    }
+  });
+}
+
+function setupDraftControls() {
+  const series = roomState.series;
+  if (!series?.current) return;
+  if (roomState.phase === 'drafting') {
+    const locked = new Set([
+      ...series.locked,
+      ...series.current.draft.bans.blue, ...series.current.draft.bans.red,
+      ...series.current.draft.picks.blue, ...series.current.draft.picks.red,
+    ]);
+    pendingDraftChampionId = null;
+    setupChampionPicker('draft-champion', (champion) => { pendingDraftChampionId = champion.id; }, () => ({
+      ids: locked,
+      message: 'Tướng này đã bị cấm, đã được chọn hoặc bị khoá Fearless.',
+    }));
+    const confirm = () => {
+      const input = document.querySelector('#draft-champion');
+      const champion = champions.find((item) => item.id === pendingDraftChampionId)
+        ?? champions.find((item) => item.name.toLowerCase() === input.value.trim().toLowerCase());
+      if (!champion) return showToast('Chọn một tướng có trong danh sách.');
+      if (locked.has(champion.id)) return showToast('Tướng này không còn khả dụng.');
+      emitWithAck('draft:select', { championId: champion.id });
+    };
+    document.querySelector('#draft-confirm')?.addEventListener('click', confirm);
+    document.querySelector('#draft-champion')?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.defaultPrevented) return;
+      event.preventDefault();
+      confirm();
+    });
+    if (roomState.timerSeconds) {
+      updateTimerDisplay();
+      timerInterval = setInterval(updateTimerDisplay, 250);
+    }
+  }
+  if (roomState.phase === 'loadout') {
+    roomScreen.querySelectorAll('select[data-lane]').forEach((select) => {
+      select.addEventListener('change', () => {
+        const loadout = currentLoadout();
+        const lane = select.dataset.lane;
+        const previous = loadout.lanes[lane];
+        const swapLane = LANES.find((candidate) => loadout.lanes[candidate] === select.value);
+        loadout.lanes[lane] = select.value;
+        if (swapLane && swapLane !== lane) loadout.lanes[swapLane] = previous;
+        sendLoadout(loadout);
+      });
+    });
+    roomScreen.querySelectorAll('select[data-slot]').forEach((select) => {
+      select.addEventListener('change', () => {
+        const loadout = currentLoadout();
+        loadout.items[select.dataset.champion][Number(select.dataset.slot)] = select.value || null;
+        sendLoadout(loadout);
+      });
+    });
+    document.querySelector('#loadout-auto')?.addEventListener('click', () => {
+      const loadout = currentLoadout();
+      for (const championId of Object.keys(loadout.items)) loadout.items[championId] = Array(6).fill(null);
+      sendLoadout(loadout);
+    });
+    document.querySelector('#loadout-ready')?.addEventListener('click', () => emitWithAck('draft:ready', {}));
+  }
+  document.querySelector('#next-game')?.addEventListener('click', () => emitWithAck('draft:ready', {}));
+  document.querySelector('#battle-skip')?.addEventListener('click', () => emitWithAck('draft:skip', {}));
+  roomScreen.querySelectorAll('.battle-details').forEach((details) => {
+    details.addEventListener('toggle', () => {
+      if (details.open) openBattleDetails.add(details.dataset.key);
+      else openBattleDetails.delete(details.dataset.key);
+    });
+  });
+}
+
 function submitGuess() {
   const guessInput = document.querySelector('#guess-champion');
   const champion = champions.find((item) => item.name.toLowerCase() === guessInput.value.trim().toLowerCase());
@@ -709,6 +1025,11 @@ async function loadChampions() {
     if (!response.ok) throw new Error(`Máy chủ trả về HTTP ${response.status}`);
     const payload = await response.json();
     champions = payload.champions;
+    championById = new Map(champions.map((champion) => [champion.id, champion]));
+    const itemResponse = await fetch('/api/items');
+    if (!itemResponse.ok) throw new Error(`Máy chủ trả về HTTP ${itemResponse.status}`);
+    items = (await itemResponse.json()).items;
+    itemById = new Map(items.map((item) => [item.id, item]));
     document.querySelector('#create-room').disabled = false;
     document.querySelector('#join-room').disabled = false;
   } catch (error) {

@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "sync:champions": "node scripts/sync-champion-metadata.js",
+    "sync:combat": "node scripts/sync-combat-data.js",
     "test": "node --test"
   },
   "dependencies": {

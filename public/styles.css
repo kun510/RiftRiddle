@@ -243,3 +243,64 @@ h1 em { color: var(--accent-bright); font-style: normal; }
   .clue-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .page-footer { gap: 12px; font-size: 7px; }
 }
+
+/* ---------- Team battle (BO5) ---------- */
+.series-bar { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; justify-content: space-between; margin: 16px 0; padding: 11px 14px; border: 1px solid #303b45; border-radius: 6px; font: 10px var(--mono); letter-spacing: .08em; color: var(--muted); }
+.series-bar strong { color: var(--text); font: 600 15px 'Segoe UI', Arial, sans-serif; letter-spacing: 0; }
+.draft-board { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0; }
+.draft-side { padding: 12px 14px; border: 1px solid #303b45; border-radius: 6px; }
+.draft-side h4 { margin: 0 0 10px; font-size: 13px; }
+.draft-side-blue h4 { color: #8fb5e0; }
+.draft-side-red h4 { color: var(--red); }
+.draft-side.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(220, 220, 220, .08); }
+.draft-label { margin: 8px 0 4px; color: var(--muted); font: 9px var(--mono); letter-spacing: .1em; }
+.draft-list { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.draft-list li { padding: 4px 8px; border: 1px solid #3a4651; border-radius: 4px; font-size: 12px; }
+.draft-bans li { text-decoration: line-through; color: var(--muted); }
+.draft-bans li.draft-slot-empty, .draft-slot-empty { text-decoration: none; color: #55616c; border-style: dashed; }
+.draft-locked { margin-top: 10px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.loadout-lanes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 12px 0 16px; }
+.loadout-lane { display: grid; gap: 5px; font: 9px var(--mono); color: var(--muted); letter-spacing: .08em; }
+.loadout-lane select, .loadout-slot select { padding: 7px 8px; font-size: 11px; }
+.loadout-champion { margin: 10px 0; padding: 10px 12px; border: 1px solid #303b45; border-radius: 6px; }
+.loadout-champion h4 { margin: 0 0 8px; font-size: 13px; }
+.loadout-slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.loadout-slot { display: grid; gap: 4px; font: 9px var(--mono); color: var(--muted); }
+.loadout-slot small { font: 10px 'Segoe UI', Arial, sans-serif; color: #8c98a2; line-height: 1.35; min-height: 14px; }
+.loadout-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.team-sheets { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0; }
+.team-sheet { padding: 10px 12px; border: 1px solid #303b45; border-radius: 6px; }
+.team-sheet h4 { margin: 0 0 8px; font-size: 13px; }
+.team-sheet-blue h4 { color: #8fb5e0; }
+.team-sheet-red h4 { color: var(--red); }
+.team-sheet-row { display: grid; grid-template-columns: 48px 1fr; gap: 2px 8px; padding: 5px 0; border-top: 1px solid rgba(145, 161, 174, .12); font-size: 12px; }
+.team-sheet-row span { color: var(--muted); font: 9px var(--mono); padding-top: 3px; }
+.team-sheet-row small { grid-column: 2; color: #8c98a2; font-size: 10px; line-height: 1.4; }
+.battle-timeline { display: grid; gap: 10px; }
+.battle-event { padding: 11px 13px; border: 1px solid #303b45; border-left-width: 3px; border-radius: 6px; }
+.battle-event-blue { border-left-color: #6f9fd6; }
+.battle-event-red { border-left-color: var(--red); }
+.battle-event-head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.battle-event-head strong { font-size: 13px; }
+.battle-time { color: var(--accent); font: 11px var(--mono); }
+.battle-score { margin-left: auto; color: var(--muted); font: 10px var(--mono); }
+.battle-matchup { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.battle-outcome { margin: 7px 0 4px; font-size: 13px; }
+.battle-reasons { margin: 4px 0 0; padding-left: 18px; color: #b9c3cb; font-size: 12px; line-height: 1.55; }
+.battle-note { display: flex; gap: 10px; align-items: baseline; padding: 2px 13px; color: #9aa6b0; font-size: 12px; line-height: 1.45; }
+.battle-note .battle-time { flex: 0 0 auto; opacity: .7; }
+.battle-curve { margin: 6px 0 0; color: var(--yellow); font-size: 11px; }
+.battle-details { margin-top: 8px; font-size: 11px; }
+.battle-details summary { cursor: pointer; color: var(--muted); }
+.battle-details table { width: 100%; margin-top: 6px; border-collapse: collapse; }
+.battle-details th, .battle-details td { padding: 4px 6px; border-top: 1px solid rgba(145, 161, 174, .14); text-align: left; vertical-align: top; }
+.battle-details th { color: var(--muted); font: 9px var(--mono); letter-spacing: .06em; }
+.score-blue { color: #8fb5e0; white-space: nowrap; }
+.score-red { color: var(--red); white-space: nowrap; }
+@media (max-width: 760px) {
+  .draft-board, .team-sheets { grid-template-columns: 1fr; }
+  .loadout-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .loadout-slots { grid-template-columns: 1fr 1fr; }
+}
+.series-games .match-history-entry { flex-direction: column; gap: 4px; }
+.series-games .match-history-entry strong { text-align: left; }

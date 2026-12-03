@@ -1,0 +1,539 @@
+{
+  "champions": {
+    "Locke": {
+      "roles": [
+        "assassin"
+      ],
+      "damageType": "physical",
+      "abilities": {
+        "R": {
+          "flags": {
+            "execute": true
+          }
+        },
+        "P": {
+          "flags": {
+            "missingHealthDamage": true
+          }
+        }
+      }
+    },
+    "Zaahen": {
+      "roles": [
+        "juggernaut",
+        "diver"
+      ],
+      "damageType": "physical",
+      "abilities": {
+        "W": {
+          "reliable": false
+        }
+      }
+    },
+    "Akali": {
+      "abilities": {
+        "Q": {
+          "cooldown": [
+            3
+          ]
+        }
+      }
+    },
+    "Belveth": {
+      "abilities": {
+        "Q": {
+          "cooldown": [
+            4
+          ]
+        }
+      }
+    },
+    "Caitlyn": {
+      "abilities": {
+        "W": {
+          "cooldown": [
+            15
+          ]
+        }
+      }
+    },
+    "Gangplank": {
+      "abilities": {
+        "E": {
+          "cooldown": [
+            6
+          ]
+        },
+        "R": {
+          "damageScale": 0.35
+        }
+      }
+    },
+    "Ivern": {
+      "abilities": {
+        "W": {
+          "cooldown": [
+            6
+          ]
+        }
+      }
+    },
+    "Jhin": {
+      "abilities": {
+        "E": {
+          "cooldown": [
+            12
+          ]
+        }
+      }
+    },
+    "Nilah": {
+      "abilities": {
+        "E": {
+          "cooldown": [
+            10
+          ]
+        }
+      }
+    },
+    "Rumble": {
+      "abilities": {
+        "E": {
+          "cooldown": [
+            6
+          ]
+        }
+      }
+    },
+    "Velkoz": {
+      "abilities": {
+        "W": {
+          "cooldown": [
+            8
+          ]
+        }
+      }
+    },
+    "Vi": {
+      "abilities": {
+        "E": {
+          "cooldown": [
+            6
+          ]
+        }
+      }
+    },
+    "Zoe": {
+      "abilities": {
+        "W": {
+          "cooldown": [
+            12
+          ]
+        },
+        "E": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Teemo": {
+      "abilities": {
+        "R": {
+          "cooldown": [
+            20
+          ]
+        }
+      }
+    },
+    "Briar": {
+      "abilities": {
+        "E": {
+          "damageScale": 0.5
+        }
+      }
+    },
+    "Corki": {
+      "abilities": {
+        "W": {
+          "damageScale": 0.5
+        },
+        "E": {
+          "damageScale": 0.6
+        },
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Fiddlesticks": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.5
+        },
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Jayce": {
+      "abilities": {
+        "W": {
+          "damageScale": 0.7
+        }
+      }
+    },
+    "Lucian": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.6
+        }
+      }
+    },
+    "MissFortune": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.5
+        }
+      }
+    },
+    "MonkeyKing": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.7,
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Nasus": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.25
+        }
+      }
+    },
+    "Neeko": {
+      "abilities": {
+        "Q": {
+          "damageScale": 0.7
+        }
+      }
+    },
+    "Nunu": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.6
+        },
+        "E": {
+          "damageParts": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    "Renekton": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.25
+        }
+      }
+    },
+    "Vayne": {
+      "abilities": {
+        "E": {
+          "damageScale": 0.5
+        }
+      }
+    },
+    "Viktor": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.5
+        }
+      }
+    },
+    "Xerath": {
+      "abilities": {
+        "R": {
+          "damageScale": 0.7
+        }
+      }
+    },
+    "AurelionSol": {
+      "abilities": {
+        "Q": {
+          "damage": [
+            {
+              "type": "magic",
+              "base": [
+                60,
+                90,
+                120,
+                150,
+                190
+              ],
+              "ap": [
+                0.7
+              ]
+            }
+          ],
+          "cooldown": [
+            4
+          ]
+        },
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Yasuo": {
+      "abilities": {
+        "E": {
+          "damage": [
+            {
+              "type": "magic",
+              "base": [
+                60,
+                70,
+                80,
+                90,
+                100
+              ],
+              "bonusAd": [
+                0.2
+              ],
+              "ap": [
+                0.6
+              ]
+            }
+          ],
+          "cooldown": [
+            2
+          ]
+        }
+      }
+    },
+    "Evelynn": {
+      "abilities": {
+        "W": {
+          "damage": []
+        },
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Ambessa": {
+      "abilities": {
+        "W": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Anivia": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            1
+          ]
+        }
+      }
+    },
+    "Blitzcrank": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            1
+          ]
+        }
+      }
+    },
+    "Draven": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "DrMundo": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        },
+        "W": {
+          "damageParts": [
+            1
+          ]
+        }
+      }
+    },
+    "Fizz": {
+      "abilities": {
+        "W": {
+          "damageParts": [
+            1
+          ]
+        },
+        "R": {
+          "damageParts": [
+            1
+          ]
+        }
+      }
+    },
+    "Jinx": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Kled": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "LeeSin": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Malphite": {
+      "abilities": {
+        "W": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Nidalee": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Pantheon": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "RekSai": {
+      "abilities": {
+        "E": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Seraphine": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Smolder": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Taliyah": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "Tristana": {
+      "abilities": {
+        "E": {
+          "damageParts": [
+            0,
+            1
+          ]
+        }
+      }
+    },
+    "Trundle": {
+      "abilities": {
+        "R": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    },
+    "TwistedFate": {
+      "abilities": {
+        "W": {
+          "damageParts": [
+            1
+          ]
+        }
+      }
+    },
+    "Varus": {
+      "abilities": {
+        "W": {
+          "damageParts": [
+            0,
+            1
+          ]
+        }
+      }
+    },
+    "Yunara": {
+      "abilities": {
+        "Q": {
+          "damageParts": [
+            0
+          ]
+        }
+      }
+    }
+  }
+}

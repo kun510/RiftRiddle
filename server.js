@@ -8,6 +8,11 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import { buildClues } from './src/game.js';
+import { createBattleData, recommendBuild, simulateGame, validateBuild } from './src/battle.js';
+import {
+  LANES, SERIES_WINS_NEEDED, applyDraftAction, createDraft, currentStep, defaultLanes, fearlessLocked,
+  isDraftComplete, unavailableChampions, validateLanes,
+} from './src/draft.js';
 
 const app = express();
 const httpServer = createServer(app);
@@ -15,7 +20,17 @@ const io = new Server(httpServer);
 const rooms = new Map();
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const timerDurations = new Set([0, 15, 30, 45, 60, 90, 120]);
-const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability']);
+const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft']);
+// Each game plays out in 7–10 real minutes: short stomps at 7, long games at 10. Tests can set a
+// fixed speed (milliseconds per in-game minute) through RIFT_RIDDLE_BATTLE_MINUTE_MS.
+const battleMinuteMsOverride = Number(process.env.RIFT_RIDDLE_BATTLE_MINUTE_MS) || 0;
+function battleMinuteMs(gameMinutes) {
+  if (battleMinuteMsOverride) return battleMinuteMsOverride;
+  const share = Math.min(1, Math.max(0, (gameMinutes - 27) / 18));
+  const realMinutes = 7 + 3 * share;
+  return (realMinutes * 60000) / Math.max(1, gameMinutes);
+}
+let battleData = null;
 let champions = [];
 let championById = new Map();
 let championMetadataById = new Map();
@@ -52,6 +67,9 @@ database.exec(`
   CREATE INDEX IF NOT EXISTS match_history_players
     ON match_history (player_one_key, player_two_key);
 `);
+if (!database.prepare('PRAGMA table_info(match_history)').all().some((column) => column.name === 'detail')) {
+  database.exec('ALTER TABLE match_history ADD COLUMN detail TEXT');
+}
 const getMatchup = database.prepare('SELECT * FROM matchups WHERE player_one_key = ? AND player_two_key = ?');
 const saveMatchup = database.prepare(`
   INSERT INTO matchups (
@@ -71,8 +89,8 @@ const addMatchupWin = database.prepare(`
 const saveMatch = database.prepare(`
   INSERT INTO match_history (
     player_one_key, player_one_name, player_two_key, player_two_name,
-    winner_key, winner_name, game_mode, played_at, player_one_score, player_two_score
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    winner_key, winner_name, game_mode, played_at, player_one_score, player_two_score, detail
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 const getPairMatchHistory = database.prepare(`
   SELECT
@@ -83,7 +101,8 @@ const getPairMatchHistory = database.prepare(`
     game_mode AS gameMode,
     played_at AS playedAt,
     player_one_score AS playerOneScore,
-    player_two_score AS playerTwoScore
+    player_two_score AS playerTwoScore,
+    detail
   FROM match_history
   WHERE (player_one_key = ? AND player_two_key = ?)
      OR (player_one_key = ? AND player_two_key = ?)
@@ -115,6 +134,7 @@ function getMatchHistory(playerOneId, playerTwoId) {
       winnerName: match.winnerName,
       gameMode: match.gameMode,
       playedAt: match.playedAt,
+      detail: match.detail ?? null,
       scores: [
         { name: match.playerOneName, score: match.playerOneScore },
         { name: match.playerTwoName, score: match.playerTwoScore },
@@ -122,7 +142,7 @@ function getMatchHistory(playerOneId, playerTwoId) {
     }));
 }
 
-function recordMatch(room, winner) {
+function recordMatch(room, winner, detail = null) {
   const [firstPlayer, secondPlayer] = [...room.players.values()];
   const [playerOneKey, playerTwoKey] = orderedPlayerKeys(firstPlayer.scoreId, secondPlayer.scoreId);
   const playerOne = firstPlayer.scoreId === playerOneKey ? firstPlayer : secondPlayer;
@@ -149,6 +169,7 @@ function recordMatch(room, winner) {
       playedAt,
       updatedMatchup.player_one_score,
       updatedMatchup.player_two_score,
+      detail,
     );
     database.exec('COMMIT');
   } catch (error) {
@@ -208,6 +229,7 @@ function migrateRoomRecords() {
           match.playedAt,
           playerOne.score,
           playerTwo.score,
+          null,
         );
       }
     }
@@ -224,6 +246,30 @@ app.use(express.static('public'));
 app.get('/api/champions', (_req, res) => {
   res.json({
     champions: champions.map(({ id, name, title, tags }) => ({ id, name, title, tags })),
+  });
+});
+
+const itemStatLabels = {
+  ad: 'SMCK', ap: 'SMPT', hp: 'Máu', armor: 'Giáp', mr: 'Kháng phép', attackSpeed: '% Tốc đánh',
+  crit: '% Chí mạng', critDamage: '% ST chí mạng', lethality: 'Sát lực', armorPen: '% Xuyên giáp',
+  magicPen: 'Xuyên phép', magicPenPercent: '% Xuyên phép', haste: 'Điểm hồi kỹ năng', lifesteal: '% Hút máu',
+  omnivamp: '% Hút máu toàn phần', moveSpeed: 'Tốc chạy', moveSpeedPercent: '% Tốc chạy',
+  healShieldPower: '% Sức mạnh hồi máu/khiên', tenacity: '% Kháng hiệu ứng', mana: 'Năng lượng',
+  hpRegen: '% Hồi máu cơ bản', manaRegen: '% Hồi năng lượng cơ bản',
+};
+app.get('/api/items', (_req, res) => {
+  res.json({
+    items: (battleData?.items ?? []).map((item) => ({
+      id: item.id,
+      name: item.name,
+      cost: item.cost,
+      boots: item.boots,
+      stats: Object.entries(item.stats).map(([stat, value]) => {
+        const label = itemStatLabels[stat] ?? stat;
+        return label.startsWith('%') ? `${value}${label}` : `${value} ${label}`;
+      }).join(', '),
+      passive: item.text,
+    })),
   });
 });
 
@@ -282,7 +328,8 @@ function publicState(room, selfId) {
       state.hintAvailable = wrongGuessCount >= room.hintNextAt && hasMoreHints;
     }
   }
-  if (room.phase === 'finished') {
+  if (room.gameMode === 'draft') state.series = publicSeries(room, selfId);
+  if (room.phase === 'finished' && room.gameMode !== 'draft') {
     state.revealedTargets = room.gameMode === 'classic'
       ? [...room.players.entries()].map(([id, player]) => ({
         id,
@@ -313,6 +360,8 @@ function clearRoomExpiry(room) {
 
 function resetMatch(room) {
   clearTurnTimer(room);
+  clearBattleTimer(room);
+  room.series = null;
   room.phase = 'lobby';
   room.pendingHintId = null;
   room.revealedSkillHints = [];
@@ -528,6 +577,258 @@ async function getModeHint(championId, gameMode) {
   throw new Error('Chế độ chơi không hợp lệ.');
 }
 
+// ---------- Team battle (BO5, Worlds draft, Hard Fearless) ----------
+
+function clearBattleTimer(room) {
+  if (room.battleTimer) clearTimeout(room.battleTimer);
+  room.battleTimer = null;
+}
+
+function socketIdForScoreId(room, scoreId) {
+  return [...room.players.entries()].find(([, player]) => player.scoreId === scoreId)?.[0] ?? null;
+}
+
+function playerNameForScoreId(room, scoreId) {
+  return [...room.players.values()].find((player) => player.scoreId === scoreId)?.name
+    ?? room.scores.get(scoreId)?.name
+    ?? 'Người chơi';
+}
+
+function sideOf(game, scoreId) {
+  if (game.sides.blue === scoreId) return 'blue';
+  if (game.sides.red === scoreId) return 'red';
+  return null;
+}
+
+function positionsOf(championId) {
+  return championMetadataById.get(championId)?.positions ?? [];
+}
+
+function startSeries(room) {
+  room.series = { games: [], wins: {}, current: null };
+  for (const player of room.players.values()) room.series.wins[player.scoreId] = 0;
+  const blueScoreId = room.nextStarterScoreId
+    ?? [...room.players.values()][0].scoreId;
+  startSeriesGame(room, blueScoreId);
+}
+
+function startSeriesGame(room, blueScoreId) {
+  const redScoreId = [...room.players.values()].find((player) => player.scoreId !== blueScoreId).scoreId;
+  room.series.current = {
+    number: room.series.games.length + 1,
+    sides: { blue: blueScoreId, red: redScoreId },
+    draft: createDraft(),
+    loadouts: {},
+    battle: null,
+  };
+  room.log = [];
+  room.phase = 'drafting';
+  for (const player of room.players.values()) player.ready = false;
+  startDraftTurn(room);
+}
+
+function startDraftTurn(room) {
+  clearTurnTimer(room);
+  const game = room.series.current;
+  const step = currentStep(game.draft);
+  if (!step) return finishDraft(room);
+  room.turnPlayerId = socketIdForScoreId(room, game.sides[step.side]);
+  if (!room.timerSeconds) return;
+
+  const expiresAt = Date.now() + room.timerSeconds * 1000;
+  const stepIndex = game.draft.step;
+  room.turnExpiresAt = expiresAt;
+  room.turnTimer = setTimeout(() => {
+    if (room.phase !== 'drafting' || room.series?.current !== game || game.draft.step !== stepIndex) return;
+    const unavailable = unavailableChampions(game.draft, room.series.games);
+    const pool = champions.filter((champion) => !unavailable.has(champion.id));
+    const championId = pool[randomInt(pool.length)].id;
+    const applied = applyDraftAction(game.draft, step.side, championId, room.series.games);
+    room.log.push({
+      type: 'draft-timeout',
+      playerName: playerNameForScoreId(room, game.sides[step.side]),
+      action: applied.action,
+      championId,
+    });
+    startDraftTurn(room);
+    broadcastState(room);
+  }, room.timerSeconds * 1000);
+  room.turnTimer.unref?.();
+}
+
+function finishDraft(room) {
+  clearTurnTimer(room);
+  const game = room.series.current;
+  room.turnPlayerId = null;
+  room.phase = 'loadout';
+  for (const side of ['blue', 'red']) {
+    const picks = game.draft.picks[side];
+    const enemies = game.draft.picks[side === 'blue' ? 'red' : 'blue'];
+    game.loadouts[game.sides[side]] = {
+      lanes: defaultLanes(picks, positionsOf),
+      items: Object.fromEntries(picks.map((championId) => [championId, recommendBuild(battleData, championId, enemies)])),
+    };
+  }
+  for (const player of room.players.values()) player.ready = false;
+}
+
+function startBattle(room) {
+  const game = room.series.current;
+  const teams = {};
+  for (const side of ['blue', 'red']) {
+    const scoreId = game.sides[side];
+    const loadout = game.loadouts[scoreId];
+    const enemies = game.draft.picks[side === 'blue' ? 'red' : 'blue'];
+    teams[side] = {
+      name: playerNameForScoreId(room, scoreId),
+      lanes: { ...loadout.lanes },
+      items: Object.fromEntries(Object.entries(loadout.items)
+        .map(([championId, items]) => [championId, recommendBuild(battleData, championId, enemies, items)])),
+    };
+  }
+  const result = simulateGame(battleData, teams);
+  game.battle = {
+    teams,
+    result,
+    revealed: 0,
+    skipped: new Set(),
+    complete: false,
+    startedAt: Date.now(),
+    minuteMs: battleMinuteMs(result.events.at(-1).minute),
+  };
+  room.phase = 'battle';
+  for (const player of room.players.values()) player.ready = false;
+  scheduleBattleReveal(room);
+}
+
+function scheduleBattleReveal(room) {
+  clearBattleTimer(room);
+  const game = room.series?.current;
+  if (!game?.battle || game.battle.complete) return;
+  const { events } = game.battle.result;
+  const dueAt = (event) => game.battle.startedAt + event.minute * game.battle.minuteMs;
+  const now = Date.now();
+  let revealed = game.battle.revealed;
+  while (revealed < events.length && dueAt(events[revealed]) <= now) revealed += 1;
+  if (revealed !== game.battle.revealed) {
+    game.battle.revealed = revealed;
+    if (revealed >= events.length) {
+      completeSeriesGame(room);
+      return;
+    }
+  }
+  room.battleTimer = setTimeout(() => {
+    if (room.series?.current !== game || room.phase !== 'battle') return;
+    scheduleBattleReveal(room);
+    broadcastState(room);
+  }, Math.max(0, dueAt(events[revealed]) - now));
+  room.battleTimer.unref?.();
+}
+
+function completeSeriesGame(room) {
+  clearBattleTimer(room);
+  const series = room.series;
+  const game = series.current;
+  const { result, teams } = game.battle;
+  game.battle.complete = true;
+  game.battle.revealed = result.events.length;
+  const winnerScoreId = game.sides[result.winner];
+  series.wins[winnerScoreId] += 1;
+  series.games.push({
+    number: game.number,
+    sides: { ...game.sides },
+    picks: game.draft.picks,
+    bans: game.draft.bans,
+    teams,
+    winner: result.winner,
+    duration: result.duration,
+    kills: result.kills,
+  });
+  for (const player of room.players.values()) player.ready = false;
+
+  if (series.wins[winnerScoreId] >= SERIES_WINS_NEEDED) {
+    const winnerId = socketIdForScoreId(room, winnerScoreId);
+    const winner = room.players.get(winnerId);
+    const loserScoreId = game.sides[result.winner === 'blue' ? 'red' : 'blue'];
+    const detail = `BO5 ${series.wins[winnerScoreId]}-${series.wins[loserScoreId]}`;
+    try {
+      recordMatch(room, winner, detail);
+    } catch (error) {
+      console.error(`Không lưu được điểm BO5 trong phòng ${room.code}:`, error);
+    }
+    room.phase = 'finished';
+    room.winnerId = winnerId;
+    room.nextStarterScoreId = winnerScoreId;
+    return;
+  }
+  room.phase = 'intermission';
+}
+
+function publicSeries(room, selfId) {
+  const series = room.series;
+  if (!series) return null;
+  const self = room.players.get(selfId);
+  const game = series.current;
+  const sideFor = (scoreId) => ({
+    id: socketIdForScoreId(room, scoreId),
+    name: playerNameForScoreId(room, scoreId),
+    wins: series.wins[scoreId] ?? 0,
+  });
+  const publicGame = game && {
+    number: game.number,
+    blue: sideFor(game.sides.blue),
+    red: sideFor(game.sides.red),
+    mySide: self ? sideOf(game, self.scoreId) : null,
+    draft: {
+      bans: game.draft.bans,
+      picks: game.draft.picks,
+      step: game.draft.step,
+      current: currentStep(game.draft),
+    },
+    loadout: room.phase === 'loadout' && self ? game.loadouts[self.scoreId] ?? null : null,
+    battle: null,
+  };
+  if (publicGame && game.battle) {
+    const skipped = self && game.battle.skipped.has(self.scoreId);
+    const showAll = game.battle.complete || skipped;
+    const events = game.battle.result.events;
+    publicGame.battle = {
+      teams: game.battle.teams,
+      events: showAll ? events : events.slice(0, game.battle.revealed),
+      totalEvents: events.length,
+      complete: game.battle.complete,
+      skipped: Boolean(skipped),
+      result: showAll
+        ? { winner: game.battle.result.winner, duration: game.battle.result.duration, kills: game.battle.result.kills }
+        : null,
+    };
+  }
+  return {
+    bestOf: SERIES_WINS_NEEDED * 2 - 1,
+    winsNeeded: SERIES_WINS_NEEDED,
+    locked: [...fearlessLocked(series.games)],
+    current: publicGame,
+    games: series.games.map((past) => ({
+      number: past.number,
+      blue: { name: playerNameForScoreId(room, past.sides.blue), ...past.teams.blue },
+      red: { name: playerNameForScoreId(room, past.sides.red), ...past.teams.red },
+      bans: past.bans,
+      winner: past.winner,
+      duration: past.duration,
+      kills: past.kills,
+    })),
+  };
+}
+
+function draftRoomFor(socket, ack, phase) {
+  const room = rooms.get(socket.data.roomCode);
+  const player = room?.players.get(socket.id);
+  if (!room || !player) return sendError(ack, 'Bạn không ở trong phòng.');
+  if (room.gameMode !== 'draft' || !room.series?.current) return sendError(ack, 'Phòng không ở chế độ Đấu đội BO5.');
+  if (phase && !phase.includes(room.phase)) return sendError(ack, 'Thao tác không hợp lệ ở giai đoạn này.');
+  return { room, player, game: room.series.current };
+}
+
 io.on('connection', (socket) => {
   socket.on('room:create', ({ name, timerSeconds = 0, gameMode = 'classic' } = {}, ack) => {
     if (socket.data.roomCode) return sendError(ack, 'Bạn đang ở trong một phòng.');
@@ -562,6 +863,8 @@ io.on('connection', (socket) => {
       log: [],
       chatMessages: [],
       expiryTimer: null,
+      series: null,
+      battleTimer: null,
     };
     rooms.set(room.code, room);
     socket.data.roomCode = room.code;
@@ -653,12 +956,97 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
+  socket.on('draft:select', ({ championId } = {}, ack) => {
+    const context = draftRoomFor(socket, ack, ['drafting']);
+    if (!context) return;
+    const { room, player, game } = context;
+    if (!championById.has(championId)) return sendError(ack, 'Không tìm thấy vị tướng này.');
+    const side = sideOf(game, player.scoreId);
+    try {
+      applyDraftAction(game.draft, side, championId, room.series.games);
+    } catch (error) {
+      return sendError(ack, error.message);
+    }
+    if (isDraftComplete(game.draft)) finishDraft(room);
+    else startDraftTurn(room);
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
+  socket.on('draft:loadout', ({ lanes, items } = {}, ack) => {
+    const context = draftRoomFor(socket, ack, ['loadout']);
+    if (!context) return;
+    const { room, player, game } = context;
+    const picks = game.draft.picks[sideOf(game, player.scoreId)];
+    if (!validateLanes(lanes, picks)) return sendError(ack, 'Mỗi vị trí cần một tướng khác nhau trong đội của bạn.');
+    if (!items || typeof items !== 'object' || picks.some((championId) => !Array.isArray(items[championId]))) {
+      return sendError(ack, 'Thiếu trang bị cho tướng trong đội.');
+    }
+    const cleanItems = {};
+    for (const championId of picks) {
+      const build = items[championId].map((id) => (typeof id === 'string' && id ? id : null));
+      const error = validateBuild(battleData, build);
+      if (error) return sendError(ack, `${championById.get(championId).name}: ${error}`);
+      cleanItems[championId] = build;
+    }
+    game.loadouts[player.scoreId] = { lanes: Object.fromEntries(LANES.map((lane) => [lane, lanes[lane]])), items: cleanItems };
+    const wasReady = player.ready;
+    player.ready = false;
+    ack?.({ ok: true });
+    if (wasReady) broadcastState(room);
+    else socket.emit('room:state', publicState(room, socket.id));
+  });
+
+  socket.on('draft:ready', (_payload, ack) => {
+    const context = draftRoomFor(socket, ack, ['loadout', 'intermission']);
+    if (!context) return;
+    const { room, player, game } = context;
+    if (room.players.size !== 2) return sendError(ack, 'Đối thủ đã rời phòng.');
+    player.ready = !player.ready;
+    if ([...room.players.values()].every((candidate) => candidate.ready)) {
+      if (room.phase === 'loadout') {
+        startBattle(room);
+      } else {
+        // The loser of the previous game takes blue side (first pick).
+        const last = room.series.games.at(-1);
+        startSeriesGame(room, last.sides[last.winner === 'blue' ? 'red' : 'blue']);
+      }
+    }
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
+  socket.on('draft:skip', (_payload, ack) => {
+    const context = draftRoomFor(socket, ack, ['battle']);
+    if (!context) return;
+    const { room, player, game } = context;
+    game.battle.skipped.add(player.scoreId);
+    if ([...room.players.values()].every((candidate) => game.battle.skipped.has(candidate.scoreId))) {
+      completeSeriesGame(room);
+      ack?.({ ok: true });
+      broadcastState(room);
+      return;
+    }
+    ack?.({ ok: true });
+    socket.emit('room:state', publicState(room, socket.id));
+  });
+
   socket.on('room:ready', async (_payload, ack) => {
     const room = rooms.get(socket.data.roomCode);
     const player = room?.players.get(socket.id);
     if (!room || !player || room.phase !== 'lobby') return sendError(ack, 'Phòng không ở trạng thái chờ.');
     if (room.starting) return sendError(ack, 'Đang chuẩn bị ván đấu. Hãy chờ một chút.');
     if (room.players.size !== 2) return sendError(ack, 'Đang chờ người chơi thứ hai.');
+    if (room.gameMode === 'draft') {
+      player.ready = !player.ready;
+      if ([...room.players.values()].every((candidate) => candidate.ready)) {
+        room.log = [];
+        startSeries(room);
+      }
+      ack?.({ ok: true });
+      broadcastState(room);
+      return;
+    }
     if (room.gameMode === 'classic' && !player.targetId) return sendError(ack, 'Hãy chọn tướng bí mật trước.');
     player.ready = !player.ready;
 
@@ -875,6 +1263,11 @@ async function loadChampions() {
   }));
   championById = new Map(champions.map((champion) => [champion.id, champion]));
   championMetadataById = new Map(catalogue.champions.map((entry) => [entry.id, entry.metadata]));
+  const combat = JSON.parse(await readFile(new URL('./data/combat.json', import.meta.url), 'utf8'));
+  if (champions.some((champion) => !combat.champions?.[champion.id])) {
+    throw new Error('Tệp data/combat.json thiếu dữ liệu chiến đấu của một số tướng. Hãy chạy npm run sync:combat.');
+  }
+  battleData = createBattleData(combat);
   if (championById.size !== champions.length || championMetadataById.size !== champions.length) {
     throw new Error('Tệp dữ liệu tướng có mã trùng lặp hoặc thiếu manh mối.');
   }

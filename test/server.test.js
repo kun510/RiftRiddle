@@ -423,3 +423,128 @@ test('scores and match history survive a server restart', { timeout: 30000 }, as
   assert.deepEqual(otherPair.room.players.map((player) => player.score), [0, 0]);
   assert.equal(otherPair.room.matchHistory.length, 0);
 });
+
+test('team battle: Worlds draft with Hard Fearless, private loadouts and a BO5 series', { timeout: 90000 }, async (t) => {
+  const port = await availablePort();
+  const url = `http://127.0.0.1:${port}`;
+  const dataDirectory = await mkdtemp(join(tmpdir(), 'rift-riddle-draft-test-'));
+  const child = spawn(process.execPath, [serverFile], {
+    cwd: projectDirectory,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      RIFT_RIDDLE_DB_PATH: join(dataDirectory, 'scores.sqlite'),
+      RIFT_RIDDLE_BATTLE_MINUTE_MS: '2',
+    },
+    stdio: 'ignore',
+  });
+  const clients = [];
+  t.after(async () => {
+    for (const client of clients) client.disconnect();
+    await stopServer(child);
+    await rm(dataDirectory, { recursive: true, force: true });
+  });
+
+  let champions;
+  const startupDeadline = Date.now() + 30000;
+  while (Date.now() < startupDeadline) {
+    if (child.exitCode !== null) throw new Error(`Game server exited with code ${child.exitCode}.`);
+    try {
+      const response = await fetch(`${url}/api/champions`);
+      if (response.ok) {
+        champions = (await response.json()).champions;
+        break;
+      }
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert.ok(champions?.length);
+  const items = (await (await fetch(`${url}/api/items`)).json()).items;
+  assert.ok(items.length > 60 && items.some((item) => item.boots));
+
+  const first = await connectClient(url);
+  const second = await connectClient(url);
+  clients.push(first, second);
+  const created = await emitAck(first, 'room:create', { name: 'Đội A', gameMode: 'draft' });
+  assert.equal(created.room.gameMode, 'draft');
+  await emitAck(second, 'room:join', { name: 'Đội B', code: created.room.code });
+  await emitAck(first, 'room:ready', {});
+  await emitAck(second, 'room:ready', {});
+
+  const clientFor = (state, side) => (state.series.current[side].id === first.id ? first : second);
+  const usedPicks = new Set();
+  let gamesPlayed = 0;
+  let previousLoserSide = null;
+  while (true) {
+    const drafting = await waitForState(first, (state) => state.phase === 'drafting' && state.series.current.number === gamesPlayed + 1);
+    if (previousLoserSide) {
+      assert.equal(drafting.series.current.blue.name, previousLoserSide, 'the previous loser takes blue side');
+    }
+    if (gamesPlayed > 0) {
+      const lockedId = [...usedPicks][0];
+      const step = drafting.series.current.draft.current;
+      await assert.rejects(emitAck(clientFor(drafting, step.side), 'draft:select', { championId: lockedId }), /Fearless/);
+    }
+    const pool = champions.map((champion) => champion.id).filter((id) => !usedPicks.has(id));
+    let cursor = gamesPlayed * 3;
+    for (let step = 0; step < 20; step += 1) {
+      const state = await waitForState(first, (candidate) => candidate.phase === 'drafting' && candidate.series.current.draft.step === step);
+      const { side } = state.series.current.draft.current;
+      if (step === 0) {
+        const wrong = side === 'blue' ? 'red' : 'blue';
+        await assert.rejects(emitAck(clientFor(state, wrong), 'draft:select', { championId: pool[cursor] }), /lượt/);
+      }
+      await emitAck(clientFor(state, side), 'draft:select', { championId: pool[cursor] });
+      cursor += 1;
+    }
+    const loadoutFirst = await waitForState(first, (state) => state.phase === 'loadout');
+    const loadoutSecond = await waitForState(second, (state) => state.phase === 'loadout');
+    const mine = loadoutFirst.series.current.loadout;
+    assert.ok(mine, 'each player sees their own loadout');
+    assert.equal(Object.keys(mine.items).length, 5);
+    assert.notDeepEqual(mine.lanes, loadoutSecond.series.current.loadout.lanes);
+    for (const pick of [...loadoutFirst.series.current.draft.picks.blue, ...loadoutFirst.series.current.draft.picks.red]) usedPicks.add(pick);
+
+    // Player one swaps two lanes and forces a custom first item; the other player keeps the suggestion.
+    const [firstChampion] = Object.keys(mine.items);
+    const customItem = items.find((item) => !item.boots && !mine.items[firstChampion].includes(item.id));
+    const lanes = { ...mine.lanes, top: mine.lanes.support, support: mine.lanes.top };
+    const custom = { ...mine.items, [firstChampion]: [customItem.id, null, null, null, null, null] };
+    await emitAck(first, 'draft:loadout', { lanes, items: custom });
+    const saved = await waitForState(first, (state) => state.series?.current?.loadout?.items[firstChampion]?.[0] === customItem.id);
+    assert.equal(saved.series.current.loadout.lanes.top, mine.lanes.support);
+    assert.equal(second.lastRoomState.series.current.loadout.items[firstChampion], undefined, 'loadouts stay private');
+    await assert.rejects(
+      emitAck(first, 'draft:loadout', { lanes, items: { ...custom, [firstChampion]: [customItem.id, customItem.id, null, null, null, null] } }),
+      /trùng/,
+    );
+
+    await emitAck(first, 'draft:ready', {});
+    await emitAck(second, 'draft:ready', {});
+    const battle = await waitForState(first, (state) => ['battle', 'intermission', 'finished'].includes(state.phase) && state.series.current.battle);
+    const myTeam = battle.series.current.battle.teams[battle.series.current.mySide];
+    assert.equal(myTeam.items[firstChampion][0], customItem.id);
+    assert.ok(myTeam.items[firstChampion].every(Boolean), 'empty slots are filled automatically');
+    if (battle.phase === 'battle') await emitAck(first, 'draft:skip', {}).catch(() => {});
+
+    const done = await waitForState(first, (state) => ['intermission', 'finished'].includes(state.phase)
+      && state.series.games.length === gamesPlayed + 1, 15000);
+    gamesPlayed += 1;
+    const lastGame = done.series.games.at(-1);
+    assert.ok(['blue', 'red'].includes(lastGame.winner));
+    assert.equal(done.series.current.battle.events.at(-1).kind, 'end');
+    previousLoserSide = lastGame[lastGame.winner === 'blue' ? 'red' : 'blue'].name;
+    if (done.phase === 'finished') {
+      const wins = [done.series.current.blue.wins, done.series.current.red.wins].sort();
+      assert.equal(wins[1], 3);
+      assert.ok(gamesPlayed >= 3 && gamesPlayed <= 5);
+      assert.equal(done.matchHistory.length, 1);
+      assert.equal(done.matchHistory[0].gameMode, 'draft');
+      assert.equal(done.matchHistory[0].detail, `BO5 ${wins[1]}-${wins[0]}`);
+      assert.equal(done.players.find((player) => player.id === done.winnerId).score, 1);
+      break;
+    }
+    await emitAck(first, 'draft:ready', {});
+    await emitAck(second, 'draft:ready', {});
+  }
+});
