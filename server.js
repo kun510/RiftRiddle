@@ -8,7 +8,9 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import { buildClues } from './src/game.js';
-import { createBattleData, recommendBuild, simulateGame, validateBuild } from './src/battle.js';
+import {
+  createBattleData, recommendBuild, recommendRunes, runePage, simulateAram, simulateGame, validateBuild, validateRunes,
+} from './src/battle.js';
 import {
   LANES, SERIES_WINS_NEEDED, applyDraftAction, createDraft, currentStep, defaultLanes, fearlessLocked,
   isDraftComplete, unavailableChampions, validateLanes,
@@ -20,14 +22,18 @@ const io = new Server(httpServer);
 const rooms = new Map();
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const timerDurations = new Set([0, 15, 30, 45, 60, 90, 120]);
-const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft']);
+const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram']);
+const teamModes = new Set(['draft', 'aram']);
+const ARAM_REROLLS = 2;
 // Each game plays out in 7–10 real minutes: short stomps at 7, long games at 10. Tests can set a
 // fixed speed (milliseconds per in-game minute) through RIFT_RIDDLE_BATTLE_MINUTE_MS.
 const battleMinuteMsOverride = Number(process.env.RIFT_RIDDLE_BATTLE_MINUTE_MS) || 0;
-function battleMinuteMs(gameMinutes) {
+// ARAM games are shorter: 5–7 real minutes.
+function battleMinuteMs(gameMinutes, mode = 'draft') {
   if (battleMinuteMsOverride) return battleMinuteMsOverride;
-  const share = Math.min(1, Math.max(0, (gameMinutes - 27) / 18));
-  const realMinutes = 7 + 3 * share;
+  const aram = mode === 'aram';
+  const share = Math.min(1, Math.max(0, aram ? (gameMinutes - 12) / 10 : (gameMinutes - 27) / 18));
+  const realMinutes = aram ? 5 + 2 * share : 7 + 3 * share;
   return (realMinutes * 60000) / Math.max(1, gameMinutes);
 }
 let battleData = null;
@@ -264,12 +270,22 @@ app.get('/api/items', (_req, res) => {
       name: item.name,
       cost: item.cost,
       boots: item.boots,
+      tier: item.tier,
+      category: item.category,
+      plain: item.plain,
       stats: Object.entries(item.stats).map(([stat, value]) => {
         const label = itemStatLabels[stat] ?? stat;
         return label.startsWith('%') ? `${value}${label}` : `${value} ${label}`;
       }).join(', '),
       passive: item.text,
     })),
+  });
+});
+app.get('/api/cosmetics', (_req, res) => {
+  res.json({
+    runes: (battleData?.runes ?? []).map((tree) => ({ key: tree.key, name: tree.name, keystones: tree.keystones.map(({ key, name }) => ({ key, name })) })),
+    wards: battleData?.wards ?? [],
+    skins: battleData?.skins ?? {},
   });
 });
 
@@ -328,8 +344,8 @@ function publicState(room, selfId) {
       state.hintAvailable = wrongGuessCount >= room.hintNextAt && hasMoreHints;
     }
   }
-  if (room.gameMode === 'draft') state.series = publicSeries(room, selfId);
-  if (room.phase === 'finished' && room.gameMode !== 'draft') {
+  if (teamModes.has(room.gameMode)) state.series = publicSeries(room, selfId);
+  if (room.phase === 'finished' && !teamModes.has(room.gameMode)) {
     state.revealedTargets = room.gameMode === 'classic'
       ? [...room.players.entries()].map(([id, player]) => ({
         id,
@@ -600,6 +616,11 @@ function sideOf(game, scoreId) {
   return null;
 }
 
+function skinName(championId, num) {
+  const skin = (battleData.skins[championId] ?? []).find((entry) => entry.num === Number(num));
+  return skin && skin.num ? skin.name : null;
+}
+
 function positionsOf(championId) {
   return championMetadataById.get(championId)?.positions ?? [];
 }
@@ -622,9 +643,51 @@ function startSeriesGame(room, blueScoreId) {
     battle: null,
   };
   room.log = [];
-  room.phase = 'drafting';
   for (const player of room.players.values()) player.ready = false;
+  if (room.gameMode === 'aram') {
+    startAramPick(room);
+    return;
+  }
+  room.phase = 'drafting';
   startDraftTurn(room);
+}
+
+// ARAM: each player is dealt five random champions, may reroll a slot twice per game, and may swap
+// with the shared bench where rerolled champions land.
+function startAramPick(room) {
+  const game = room.series.current;
+  const shuffled = [...champions].sort(() => randomInt(1000) - 500).map((champion) => champion.id);
+  game.aram = {
+    rolls: {
+      [game.sides.blue]: shuffled.slice(0, 5),
+      [game.sides.red]: shuffled.slice(5, 10),
+    },
+    rerolls: { [game.sides.blue]: ARAM_REROLLS, [game.sides.red]: ARAM_REROLLS },
+    bench: [],
+  };
+  room.phase = 'aramPick';
+  room.turnPlayerId = null;
+  clearTurnTimer(room);
+  const seconds = Math.max(60, room.timerSeconds || 0);
+  if (!room.timerSeconds) return;
+  room.turnExpiresAt = Date.now() + seconds * 1000;
+  room.turnTimer = setTimeout(() => {
+    if (room.phase !== 'aramPick' || room.series?.current !== game) return;
+    finishAramPick(room);
+    broadcastState(room);
+  }, seconds * 1000);
+  room.turnTimer.unref?.();
+}
+
+function aramTaken(game) {
+  return new Set([...Object.values(game.aram.rolls).flat(), ...game.aram.bench]);
+}
+
+function finishAramPick(room) {
+  const game = room.series.current;
+  game.draft.picks.blue = [...game.aram.rolls[game.sides.blue]];
+  game.draft.picks.red = [...game.aram.rolls[game.sides.red]];
+  finishDraft(room);
 }
 
 function startDraftTurn(room) {
@@ -664,9 +727,14 @@ function finishDraft(room) {
   for (const side of ['blue', 'red']) {
     const picks = game.draft.picks[side];
     const enemies = game.draft.picks[side === 'blue' ? 'red' : 'blue'];
+    const recommended = Object.fromEntries(picks.map((championId) => [championId, recommendBuild(battleData, championId, enemies)]));
     game.loadouts[game.sides[side]] = {
       lanes: defaultLanes(picks, positionsOf),
-      items: Object.fromEntries(picks.map((championId) => [championId, recommendBuild(battleData, championId, enemies)])),
+      items: structuredClone(recommended),
+      recommended,
+      runes: Object.fromEntries(picks.map((championId) => [championId, recommendRunes(battleData, championId)])),
+      skins: Object.fromEntries(picks.map((championId) => [championId, 0])),
+      ward: 0,
     };
   }
   for (const player of room.players.values()) player.ready = false;
@@ -684,9 +752,15 @@ function startBattle(room) {
       lanes: { ...loadout.lanes },
       items: Object.fromEntries(Object.entries(loadout.items)
         .map(([championId, items]) => [championId, recommendBuild(battleData, championId, enemies, items)])),
+      runes: { ...loadout.runes },
+      runePages: Object.fromEntries(Object.entries(loadout.runes).map(([championId, runes]) => [championId, runePage(battleData, runes)])),
+      skins: { ...loadout.skins },
+      skinNames: Object.fromEntries(Object.entries(loadout.skins).map(([championId, num]) => [championId, skinName(championId, num)])),
+      ward: battleData.wards.find((ward) => ward.id === loadout.ward)?.name ?? 'Mắt Mặc Định',
     };
   }
-  const result = simulateGame(battleData, teams);
+  const simulate = room.gameMode === 'aram' ? simulateAram : simulateGame;
+  const result = simulate(battleData, { ...teams, seed: `${room.code}:${game.number}` });
   game.battle = {
     teams,
     result,
@@ -694,7 +768,7 @@ function startBattle(room) {
     skipped: new Set(),
     complete: false,
     startedAt: Date.now(),
-    minuteMs: battleMinuteMs(result.events.at(-1).minute),
+    minuteMs: battleMinuteMs(result.events.at(-1).minute, room.gameMode),
   };
   room.phase = 'battle';
   for (const player of room.players.values()) player.ready = false;
@@ -750,7 +824,7 @@ function completeSeriesGame(room) {
     const winnerId = socketIdForScoreId(room, winnerScoreId);
     const winner = room.players.get(winnerId);
     const loserScoreId = game.sides[result.winner === 'blue' ? 'red' : 'blue'];
-    const detail = `BO5 ${series.wins[winnerScoreId]}-${series.wins[loserScoreId]}`;
+    const detail = `${room.gameMode === 'aram' ? 'ARAM ' : ''}BO5 ${series.wins[winnerScoreId]}-${series.wins[loserScoreId]}`;
     try {
       recordMatch(room, winner, detail);
     } catch (error) {
@@ -786,15 +860,23 @@ function publicSeries(room, selfId) {
       current: currentStep(game.draft),
     },
     loadout: room.phase === 'loadout' && self ? game.loadouts[self.scoreId] ?? null : null,
+    aram: game.aram && self ? {
+      roll: game.aram.rolls[self.scoreId] ?? [],
+      rerolls: game.aram.rerolls[self.scoreId] ?? 0,
+      bench: game.aram.bench,
+    } : null,
     battle: null,
   };
   if (publicGame && game.battle) {
     const skipped = self && game.battle.skipped.has(self.scoreId);
     const showAll = game.battle.complete || skipped;
     const events = game.battle.result.events;
+    const visible = showAll ? events : events.slice(0, game.battle.revealed);
     publicGame.battle = {
       teams: game.battle.teams,
-      events: showAll ? events : events.slice(0, game.battle.revealed),
+      // The live scoreboard is the state after the latest visible event; events travel without it.
+      hud: visible.at(-1)?.hud ?? null,
+      events: visible.map(({ hud: _hud, ...event }) => event),
       totalEvents: events.length,
       complete: game.battle.complete,
       skipped: Boolean(skipped),
@@ -806,7 +888,8 @@ function publicSeries(room, selfId) {
   return {
     bestOf: SERIES_WINS_NEEDED * 2 - 1,
     winsNeeded: SERIES_WINS_NEEDED,
-    locked: [...fearlessLocked(series.games)],
+    mode: room.gameMode,
+    locked: room.gameMode === 'draft' ? [...fearlessLocked(series.games)] : [],
     current: publicGame,
     games: series.games.map((past) => ({
       number: past.number,
@@ -824,7 +907,7 @@ function draftRoomFor(socket, ack, phase) {
   const room = rooms.get(socket.data.roomCode);
   const player = room?.players.get(socket.id);
   if (!room || !player) return sendError(ack, 'Bạn không ở trong phòng.');
-  if (room.gameMode !== 'draft' || !room.series?.current) return sendError(ack, 'Phòng không ở chế độ Đấu đội BO5.');
+  if (!teamModes.has(room.gameMode) || !room.series?.current) return sendError(ack, 'Phòng không ở chế độ đấu đội.');
   if (phase && !phase.includes(room.phase)) return sendError(ack, 'Thao tác không hợp lệ ở giai đoạn này.');
   return { room, player, game: room.series.current };
 }
@@ -973,7 +1056,40 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
-  socket.on('draft:loadout', ({ lanes, items } = {}, ack) => {
+  socket.on('aram:reroll', ({ slot } = {}, ack) => {
+    const context = draftRoomFor(socket, ack, ['aramPick']);
+    if (!context) return;
+    const { room, player, game } = context;
+    const roll = game.aram.rolls[player.scoreId];
+    if (!Number.isInteger(slot) || slot < 0 || slot >= roll.length) return sendError(ack, 'Ô tướng không hợp lệ.');
+    if (game.aram.rerolls[player.scoreId] <= 0) return sendError(ack, 'Bạn đã hết lượt đổi tướng.');
+    const taken = aramTaken(game);
+    const pool = champions.filter((champion) => !taken.has(champion.id));
+    if (!pool.length) return sendError(ack, 'Không còn tướng để đổi.');
+    game.aram.bench.push(roll[slot]);
+    roll[slot] = pool[randomInt(pool.length)].id;
+    game.aram.rerolls[player.scoreId] -= 1;
+    player.ready = false;
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
+  socket.on('aram:swap', ({ slot, championId } = {}, ack) => {
+    const context = draftRoomFor(socket, ack, ['aramPick']);
+    if (!context) return;
+    const { room, player, game } = context;
+    const roll = game.aram.rolls[player.scoreId];
+    const benchIndex = game.aram.bench.indexOf(championId);
+    if (!Number.isInteger(slot) || slot < 0 || slot >= roll.length) return sendError(ack, 'Ô tướng không hợp lệ.');
+    if (benchIndex < 0) return sendError(ack, 'Tướng này không còn trên ghế dự bị.');
+    game.aram.bench[benchIndex] = roll[slot];
+    roll[slot] = championId;
+    player.ready = false;
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
+  socket.on('draft:loadout', ({ lanes, items, runes, skins, ward } = {}, ack) => {
     const context = draftRoomFor(socket, ack, ['loadout']);
     if (!context) return;
     const { room, player, game } = context;
@@ -989,7 +1105,28 @@ io.on('connection', (socket) => {
       if (error) return sendError(ack, `${championById.get(championId).name}: ${error}`);
       cleanItems[championId] = build;
     }
-    game.loadouts[player.scoreId] = { lanes: Object.fromEntries(LANES.map((lane) => [lane, lanes[lane]])), items: cleanItems };
+    const previous = game.loadouts[player.scoreId];
+    const cleanRunes = {};
+    const cleanSkins = {};
+    for (const championId of picks) {
+      const page = runes?.[championId] ?? previous.runes[championId];
+      const runeError = validateRunes(battleData, page);
+      if (runeError) return sendError(ack, `${championById.get(championId).name}: ${runeError}`);
+      cleanRunes[championId] = { keystone: page.keystone, secondary: page.secondary };
+      const skin = Number(skins?.[championId] ?? previous.skins[championId] ?? 0);
+      if (!(battleData.skins[championId] ?? []).some((entry) => entry.num === skin)) return sendError(ack, `${championById.get(championId).name}: trang phục không hợp lệ.`);
+      cleanSkins[championId] = skin;
+    }
+    const wardId = Number(ward ?? previous.ward ?? 0);
+    if (!battleData.wards.some((entry) => entry.id === wardId)) return sendError(ack, 'Mẫu mắt không hợp lệ.');
+    game.loadouts[player.scoreId] = {
+      lanes: Object.fromEntries(LANES.map((lane) => [lane, lanes[lane]])),
+      items: cleanItems,
+      recommended: previous.recommended,
+      runes: cleanRunes,
+      skins: cleanSkins,
+      ward: wardId,
+    };
     const wasReady = player.ready;
     player.ready = false;
     ack?.({ ok: true });
@@ -998,13 +1135,15 @@ io.on('connection', (socket) => {
   });
 
   socket.on('draft:ready', (_payload, ack) => {
-    const context = draftRoomFor(socket, ack, ['loadout', 'intermission']);
+    const context = draftRoomFor(socket, ack, ['aramPick', 'loadout', 'intermission']);
     if (!context) return;
-    const { room, player, game } = context;
+    const { room, player } = context;
     if (room.players.size !== 2) return sendError(ack, 'Đối thủ đã rời phòng.');
     player.ready = !player.ready;
     if ([...room.players.values()].every((candidate) => candidate.ready)) {
-      if (room.phase === 'loadout') {
+      if (room.phase === 'aramPick') {
+        finishAramPick(room);
+      } else if (room.phase === 'loadout') {
         startBattle(room);
       } else {
         // The loser of the previous game takes blue side (first pick).
@@ -1037,7 +1176,7 @@ io.on('connection', (socket) => {
     if (!room || !player || room.phase !== 'lobby') return sendError(ack, 'Phòng không ở trạng thái chờ.');
     if (room.starting) return sendError(ack, 'Đang chuẩn bị ván đấu. Hãy chờ một chút.');
     if (room.players.size !== 2) return sendError(ack, 'Đang chờ người chơi thứ hai.');
-    if (room.gameMode === 'draft') {
+    if (teamModes.has(room.gameMode)) {
       player.ready = !player.ready;
       if ([...room.players.values()].every((candidate) => candidate.ready)) {
         room.log = [];
@@ -1267,7 +1406,14 @@ async function loadChampions() {
   if (champions.some((champion) => !combat.champions?.[champion.id])) {
     throw new Error('Tệp data/combat.json thiếu dữ liệu chiến đấu của một số tướng. Hãy chạy npm run sync:combat.');
   }
-  battleData = createBattleData(combat);
+  const cosmetics = JSON.parse(await readFile(new URL('./data/cosmetics.json', import.meta.url), 'utf8'));
+  let balance = {};
+  try {
+    balance = JSON.parse(await readFile(new URL('./data/champion-balance.json', import.meta.url), 'utf8'));
+  } catch {
+    console.warn('Chưa có data/champion-balance.json, các tướng dùng sức mạnh gốc (chạy npm run balance để tạo).');
+  }
+  battleData = createBattleData(combat, { cosmetics, balance });
   if (championById.size !== champions.length || championMetadataById.size !== champions.length) {
     throw new Error('Tệp dữ liệu tướng có mã trùng lặp hoặc thiếu manh mối.');
   }

@@ -70,7 +70,7 @@ test('recommended builds have six unique items and one pair of boots, keeping ch
   const build = recommendBuild(data, 'Jinx', ['Soraka', 'Darius']);
   assert.equal(validateBuild(data, build), null);
   assert.equal(build.filter((id) => data.itemsById.get(id).boots).length, 1);
-  const chosen = data.items.find((item) => item.name === "Rabadon's Deathcap").id;
+  const chosen = data.items.find((item) => item.nameEn === "Rabadon's Deathcap").id;
   const kept = recommendBuild(data, 'Jinx', [], [chosen, null, null, null, null, null]);
   assert.equal(kept[0], chosen);
   assert.equal(validateBuild(data, kept), null);

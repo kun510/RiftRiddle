@@ -548,3 +548,87 @@ test('team battle: Worlds draft with Hard Fearless, private loadouts and a BO5 s
     await emitAck(second, 'draft:ready', {});
   }
 });
+
+test('ARAM BO5: random champions with rerolls and bench swaps, runes, skins and a live scoreboard', { timeout: 90000 }, async (t) => {
+  const port = await availablePort();
+  const url = `http://127.0.0.1:${port}`;
+  const dataDirectory = await mkdtemp(join(tmpdir(), 'rift-riddle-aram-test-'));
+  const child = spawn(process.execPath, [serverFile], {
+    cwd: projectDirectory,
+    env: { ...process.env, PORT: String(port), RIFT_RIDDLE_DB_PATH: join(dataDirectory, 'scores.sqlite'), RIFT_RIDDLE_BATTLE_MINUTE_MS: '2' },
+    stdio: 'ignore',
+  });
+  const clients = [];
+  t.after(async () => {
+    for (const client of clients) client.disconnect();
+    await stopServer(child);
+    await rm(dataDirectory, { recursive: true, force: true });
+  });
+  const startupDeadline = Date.now() + 30000;
+  let ready = false;
+  while (Date.now() < startupDeadline && !ready) {
+    if (child.exitCode !== null) throw new Error(`Game server exited with code ${child.exitCode}.`);
+    try { ready = (await fetch(`${url}/api/champions`)).ok; } catch {}
+    if (!ready) await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  const cosmetics = await (await fetch(`${url}/api/cosmetics`)).json();
+  assert.equal(cosmetics.runes.length, 5);
+  assert.ok(cosmetics.wards.length > 10 && Object.keys(cosmetics.skins).length > 150);
+
+  const first = await connectClient(url);
+  const second = await connectClient(url);
+  clients.push(first, second);
+  const created = await emitAck(first, 'room:create', { name: 'Đội A', gameMode: 'aram' });
+  await emitAck(second, 'room:join', { name: 'Đội B', code: created.room.code });
+  await emitAck(first, 'room:ready', {});
+  await emitAck(second, 'room:ready', {});
+
+  let gamesPlayed = 0;
+  while (true) {
+    const pick = await waitForState(first, (state) => state.phase === 'aramPick' && state.series.current.number === gamesPlayed + 1);
+    const roll = pick.series.current.aram.roll;
+    assert.equal(roll.length, 5);
+    const otherPick = await waitForState(second, (state) => state.phase === 'aramPick' && state.series.current.number === gamesPlayed + 1);
+    assert.equal(otherPick.series.current.aram.roll.some((id) => roll.includes(id)), false, 'each player gets different champions');
+    if (gamesPlayed === 0) {
+      await emitAck(first, 'aram:reroll', { slot: 0 });
+      await emitAck(first, 'aram:reroll', { slot: 1 });
+      await assert.rejects(emitAck(first, 'aram:reroll', { slot: 2 }), /hết lượt/);
+      const benched = await waitForState(second, (state) => state.series.current.aram.bench.length === 2);
+      assert.ok(benched.series.current.aram.bench.includes(roll[0]), 'rerolled champions go to the shared bench');
+      await emitAck(second, 'aram:swap', { slot: 0, championId: roll[0] });
+      await waitForState(second, (state) => state.series.current.aram.roll[0] === roll[0]);
+    }
+    await emitAck(first, 'draft:ready', {});
+    await emitAck(second, 'draft:ready', {});
+    const loadout = await waitForState(first, (state) => state.phase === 'loadout');
+    const mine = loadout.series.current.loadout;
+    const [championId] = Object.keys(mine.items);
+    const skin = cosmetics.skins[championId].at(-1).num;
+    const runes = { ...mine.runes, [championId]: { keystone: 'Electrocute', secondary: 'Sorcery' } };
+    await emitAck(first, 'draft:loadout', { lanes: mine.lanes, items: mine.items, runes, skins: { ...mine.skins, [championId]: skin }, ward: cosmetics.wards[1].id });
+    await assert.rejects(
+      emitAck(first, 'draft:loadout', { lanes: mine.lanes, items: mine.items, runes: { ...runes, [championId]: { keystone: 'Electrocute', secondary: 'Domination' } } }),
+      /Nhánh phụ/,
+    );
+    await emitAck(first, 'draft:ready', {});
+    await emitAck(second, 'draft:ready', {});
+    const battle = await waitForState(first, (state) => ['battle', 'intermission', 'finished'].includes(state.phase) && state.series.current.battle?.hud);
+    const team = battle.series.current.battle.teams[battle.series.current.mySide];
+    assert.equal(team.runes[championId].keystone, 'Electrocute');
+    assert.equal(team.ward, cosmetics.wards[1].name);
+    assert.ok(battle.series.current.battle.hud.players.blue.length === 5, 'the scoreboard lists every champion');
+    assert.equal(battle.series.current.battle.events.some((event) => 'hud' in event), false, 'events travel without their scoreboard');
+    if (battle.phase === 'battle') await emitAck(first, 'draft:skip', {}).catch(() => {});
+    if (battle.phase === 'battle') await emitAck(second, 'draft:skip', {}).catch(() => {});
+    const done = await waitForState(first, (state) => ['intermission', 'finished'].includes(state.phase) && state.series.games.length === gamesPlayed + 1, 15000);
+    gamesPlayed += 1;
+    if (done.phase === 'finished') {
+      const wins = [done.series.current.blue.wins, done.series.current.red.wins].sort();
+      assert.equal(done.matchHistory[0].detail, `ARAM BO5 ${wins[1]}-${wins[0]}`);
+      break;
+    }
+    await emitAck(first, 'draft:ready', {});
+    await emitAck(second, 'draft:ready', {});
+  }
+});

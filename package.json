@@ -10,7 +10,8 @@
     "start": "node server.js",
     "sync:champions": "node scripts/sync-champion-metadata.js",
     "sync:combat": "node scripts/sync-combat-data.js",
-    "test": "node --test"
+    "test": "node --test",
+    "balance": "node scripts/balance-champions.js"
   },
   "dependencies": {
     "express": "^5.1.0",
