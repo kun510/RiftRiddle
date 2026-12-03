@@ -340,3 +340,11 @@ h1 em { color: var(--accent-bright); font-style: normal; }
   .hud-top { grid-template-columns: 1fr 1fr; }
   .hud-clock { grid-column: 1 / -1; order: -1; }
 }
+
+.loadout-slot .slot-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.slot-move { border: 1px solid #2c3a44; background: #13202a; color: #c8aa6e; border-radius: 4px; font-size: 9px; line-height: 1; padding: 3px 6px; cursor: pointer; }
+.slot-move:hover:not(:disabled) { background: #1d2f3b; }
+.slot-move:disabled { opacity: 0.25; cursor: default; }
+
+.hud-timers { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; padding: 6px 10px 2px; font: 11px var(--mono); color: #8c98a2; }
+.hud-timer-up { color: #c8aa6e; font-weight: 600; }

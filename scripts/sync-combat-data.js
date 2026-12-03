@@ -595,8 +595,11 @@ if (missingKits.length) console.log(`Chưa có trong data/champion-kits.json (đ
 
 // Cosmetics: skins (per champion), ward skins and rune trees, all with Vietnamese names.
 const skins = {};
+const spells = {};
 for (const champion of catalogue.champions) {
   const payload = await fetchJson(`${ddBaseVi}/champion/${encodeURIComponent(champion.id)}.json`);
+  const kit = payload.data[champion.id];
+  spells[champion.id] = { P: kit.passive.name.trim(), ...Object.fromEntries(kit.spells.map((spell, index) => ['QWER'[index], spell.name.trim()])) };
   skins[champion.id] = payload.data[champion.id].skins
     .filter((skin) => !skin.parentSkin)
     .map((skin) => ({ num: skin.num, name: skin.num === 0 ? 'Mặc định' : skin.name.trim() }));
@@ -612,5 +615,5 @@ const runes = ddRunesVi.map((tree) => ({
   keystones: tree.slots[0].runes.map((rune) => ({ id: rune.id, key: rune.key, name: rune.name })),
   slots: tree.slots.slice(1).map((slot) => slot.runes.map((rune) => ({ id: rune.id, key: rune.key, name: rune.name }))),
 }));
-await writeFile(cosmeticsUrl, `${JSON.stringify({ version, skins, wards, runes })}\n`, 'utf8');
+await writeFile(cosmeticsUrl, `${JSON.stringify({ version, skins, spells, wards, runes })}\n`, 'utf8');
 console.log(`Saved ${Object.values(skins).flat().length} skins, ${wards.length} ward skins and ${runes.length} rune trees to ${fileURLToPath(cosmeticsUrl)}.`);

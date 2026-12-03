@@ -155,7 +155,7 @@ const ROLE_COUNTERS = {
 };
 
 export const LANE_INCOME = { top: 380, jungle: 360, mid: 400, bottom: 420, support: 240 };
-const LEVEL_BY_MINUTE = [
+export const LEVEL_BY_MINUTE = [
   [0, 1], [1.5, 2], [2.5, 3], [4, 4], [5.5, 5], [7, 6], [8.5, 7], [10, 8], [11.5, 9], [13, 10],
   [15, 11], [17, 12], [19, 13], [21.5, 14], [24, 15], [27, 16], [30, 17], [34, 18],
 ];
@@ -213,6 +213,13 @@ export function createBattleData(combat, extras = {}) {
     wards: extras.cosmetics?.wards ?? [],
     balance: extras.balance ?? {},
   };
+  // Vietnamese ability names for commentary (the English one stays in nameEn).
+  for (const [championId, names] of Object.entries(extras.cosmetics?.spells ?? {})) {
+    for (const ability of combat.champions[championId]?.abilities ?? []) {
+      ability.nameEn ??= ability.name;
+      if (names[ability.key]) ability.name = names[ability.key];
+    }
+  }
   data.keystoneNames = Object.fromEntries(data.runes.flatMap((tree) => tree.keystones.map((rune) => [rune.key, rune.name])));
   // Scaling index: strength with a full build at 18 relative to strength at level 6 with one item.
   const dummy = (level) => ({ hp: 600 + 95 * (level - 1), armor: 30 + 4.5 * (level - 1), mr: 30 + 2 * (level - 1) });
@@ -928,17 +935,17 @@ function counterRules(data, a, b, fight, phase) {
   const offA = fight.firstOffense;
   const offB = fight.secondOffense;
   const roleB = primaryRole(b.profile);
-  if (!a.profile.melee && a.range >= 450 && b.profile.melee && !b.mobility) rules.push(`Range Counter: tầm đánh ${round(a.range)} của ${a.name} thả diều ${b.name} (cận chiến, không có lướt)`);
-  if (offA.cc.seconds >= 1.5 && b.mobility >= 2) rules.push(`Mobility Counter: khống chế của ${a.name} bắt được ${b.name} dù có ${b.mobility} kỹ năng lướt`);
-  if (offA.tricks.length && ['assassin', 'burst'].includes(roleB)) rules.push(`Burst Counter: ${offA.tricks[0]} giúp ${a.name} hoá giải combo của ${b.name}`);
-  if ((offA.trueOrPercent || a.armorPen || a.magicPenPercent) && (b.hp > 2200 || ['vanguard', 'warden', 'juggernaut'].includes(roleB))) rules.push(`Tank Counter: ${a.name} có sát thương chuẩn/% máu/xuyên giáp chống ${b.name}`);
-  if ((a.effects.has('antiHeal') || a.spell === 'ignite') && offB.heal > 20) rules.push(`Healing Counter: ${a.name} giảm hồi máu, khắc khả năng hồi phục của ${b.name}`);
-  if ((a.abilities.some(({ ability }) => ability.flags.ccImmune) || a.tenacity >= 30) && offB.cc.seconds >= 2) rules.push(`CC Counter: ${a.name} kháng/hoá giải khống chế của ${b.name}`);
-  if (roleB === 'artillery' && (offA.heal > 15 || a.mobility >= 1)) rules.push(`Poke Counter: ${a.name} hồi phục/áp sát được trước lối cấu rỉa của ${b.name}`);
+  if (!a.profile.melee && a.range >= 450 && b.profile.melee && !b.mobility) rules.push(`Khắc chế tầm đánh: tầm đánh ${round(a.range)} của ${a.name} thả diều ${b.name} (cận chiến, không có lướt)`);
+  if (offA.cc.seconds >= 1.5 && b.mobility >= 2) rules.push(`Khắc chế cơ động: khống chế của ${a.name} bắt được ${b.name} dù có ${b.mobility} kỹ năng lướt`);
+  if (offA.tricks.length && ['assassin', 'burst'].includes(roleB)) rules.push(`Khắc chế dồn sát thương: ${offA.tricks[0]} giúp ${a.name} hoá giải combo của ${b.name}`);
+  if ((offA.trueOrPercent || a.armorPen || a.magicPenPercent) && (b.hp > 2200 || ['vanguard', 'warden', 'juggernaut'].includes(roleB))) rules.push(`Khắc chế đỡ đòn: ${a.name} có sát thương chuẩn/% máu/xuyên giáp chống ${b.name}`);
+  if ((a.effects.has('antiHeal') || a.spell === 'ignite') && offB.heal > 20) rules.push(`Khắc chế hồi máu: ${a.name} giảm hồi máu, khắc khả năng hồi phục của ${b.name}`);
+  if ((a.abilities.some(({ ability }) => ability.flags.ccImmune) || a.tenacity >= 30) && offB.cc.seconds >= 2) rules.push(`Khắc chế khống chế: ${a.name} kháng/hoá giải khống chế của ${b.name}`);
+  if (roleB === 'artillery' && (offA.heal > 15 || a.mobility >= 1)) rules.push(`Khắc chế cấu rỉa: ${a.name} hồi phục/áp sát được trước lối cấu rỉa của ${b.name}`);
   const indexA = data.scaling.get(a.championId) ?? data.scalingMedian;
   const indexB = data.scaling.get(b.championId) ?? data.scalingMedian;
-  if (phase === 'early' && indexA <= data.scalingLow && indexB >= data.scalingHigh) rules.push(`Scaling Counter: ${a.name} ép lợi thế trước khi ${b.name} mạnh lên`);
-  if (['skirmisher', 'juggernaut'].includes(primaryRole(a.profile)) && ['enchanter', 'artillery', 'marksman', 'catcher'].includes(roleB)) rules.push(`Duel Counter: ${a.name} solo áp đảo ${b.name}`);
+  if (phase === 'early' && indexA <= data.scalingLow && indexB >= data.scalingHigh) rules.push(`Khắc chế sức mạnh theo thời gian: ${a.name} ép lợi thế trước khi ${b.name} mạnh lên`);
+  if (['skirmisher', 'juggernaut'].includes(primaryRole(a.profile)) && ['enchanter', 'artillery', 'marksman', 'catcher'].includes(roleB)) rules.push(`Khắc chế solo: ${a.name} solo áp đảo ${b.name}`);
   return rules;
 }
 
