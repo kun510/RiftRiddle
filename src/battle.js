@@ -14,7 +14,7 @@ export const GROUPS = [
   { key: 'mobility', label: 'Cơ động & khống chế', weight: 5 },
   { key: 'scaling', label: 'Sức mạnh theo thời gian', weight: 10 },
   { key: 'items', label: 'Trang bị', weight: 7 },
-  { key: 'spells', label: 'Phép bổ trợ', weight: 3 },
+  { key: 'spells', label: 'Ngọc & phép bổ trợ', weight: 3 },
   { key: 'environment', label: 'Điều kiện giao tranh', weight: 3 },
   { key: 'counter', label: 'Hệ thống khắc chế', weight: 5 },
   { key: 'strategy', label: 'Chiến thuật đội hình', weight: 2 },
@@ -36,7 +36,7 @@ export const ROLE_LABELS = {
   specialist: 'Lối chơi đặc biệt',
 };
 
-const CC_LABELS = {
+export const CC_LABELS = {
   stun: 'choáng', knockup: 'hất tung', root: 'trói chân', suppress: 'áp chế', charm: 'mê hoặc',
   fear: 'hoảng sợ', taunt: 'khiêu khích', sleep: 'ru ngủ', polymorph: 'biến hình', silence: 'câm lặng',
   ground: 'ngăn lướt', pull: 'kéo', knockback: 'đẩy lùi',
@@ -44,8 +44,97 @@ const CC_LABELS = {
 
 const SPELL_LABELS = {
   ignite: 'Thiêu Đốt', teleport: 'Dịch Chuyển', smite: 'Trừng Phạt', heal: 'Hồi Máu',
-  exhaust: 'Kiệt Sức', barrier: 'Lá Chắn',
+  exhaust: 'Kiệt Sức', barrier: 'Lá Chắn', mark: 'Ném Tuyết',
 };
+
+// ---------- Runes ----------
+// Keystones change a champion's numbers a little; a keystone that does not suit the champion's
+// class only gives part of its value.
+const KEYSTONE_EFFECTS = {
+  Electrocute: { burst: 0.08 }, DarkHarvest: { burst: 0.07 }, HailOfBlades: { burst: 0.05, dps: 0.04 },
+  GlacialAugment: { cc: 0.4, hp: 0.02 }, UnsealedSpellbook: { dps: 0.02, hp: 0.03 }, FirstStrike: { burst: 0.05 },
+  PressTheAttack: { burst: 0.04, dps: 0.05 }, LethalTempo: { dps: 0.09 }, FleetFootwork: { heal: 0.06, hp: 0.02 },
+  Conqueror: { dps: 0.07, heal: 0.04 }, GraspOfTheUndying: { hp: 0.06, heal: 0.03 }, Aftershock: { hp: 0.08, cc: 0.1 },
+  Guardian: { hp: 0.05 }, SummonAery: { burst: 0.03, hp: 0.02 }, ArcaneComet: { burst: 0.06 },
+  PhaseRush: { dps: 0.03, hp: 0.03 }, DeathfireTouch: { dps: 0.06 },
+};
+const KEYSTONE_FITS = {
+  marksman: ['LethalTempo', 'PressTheAttack', 'FleetFootwork', 'HailOfBlades'],
+  assassin: ['Electrocute', 'DarkHarvest', 'HailOfBlades', 'FirstStrike'],
+  burst: ['Electrocute', 'ArcaneComet', 'DarkHarvest', 'FirstStrike'],
+  battlemage: ['Conqueror', 'PhaseRush', 'DeathfireTouch', 'ArcaneComet'],
+  artillery: ['ArcaneComet', 'SummonAery', 'FirstStrike'],
+  skirmisher: ['Conqueror', 'LethalTempo', 'FleetFootwork', 'PressTheAttack'],
+  juggernaut: ['Conqueror', 'GraspOfTheUndying', 'PhaseRush'],
+  diver: ['Conqueror', 'Electrocute', 'Aftershock', 'HailOfBlades'],
+  vanguard: ['Aftershock', 'GlacialAugment', 'Guardian'],
+  warden: ['Guardian', 'Aftershock', 'GraspOfTheUndying'],
+  enchanter: ['SummonAery', 'Guardian', 'GlacialAugment'],
+  catcher: ['Aftershock', 'GlacialAugment', 'Guardian', 'HailOfBlades'],
+  specialist: ['Conqueror', 'ArcaneComet', 'GraspOfTheUndying', 'UnsealedSpellbook'],
+};
+const SECONDARY_EFFECTS = {
+  Precision: { dps: 0.03 }, Domination: { burst: 0.03 }, Sorcery: { burst: 0.02, dps: 0.01 },
+  Resolve: { hp: 0.03 }, Inspiration: { dps: 0.015, hp: 0.015 },
+};
+const SECONDARY_BY_ROLE = {
+  marksman: 'Domination', assassin: 'Sorcery', burst: 'Inspiration', battlemage: 'Inspiration', artillery: 'Inspiration',
+  skirmisher: 'Resolve', juggernaut: 'Resolve', diver: 'Domination', vanguard: 'Inspiration', warden: 'Inspiration',
+  enchanter: 'Resolve', catcher: 'Inspiration', specialist: 'Precision',
+};
+
+function runeTrees(data) {
+  return data.runes ?? [];
+}
+
+export function keystoneFit(profile, keystone) {
+  return profile.roles.some((role) => KEYSTONE_FITS[role]?.includes(keystone));
+}
+
+// The page a player gets when they leave runes to the computer.
+export function recommendRunes(data, championId) {
+  const profile = data.champions[championId];
+  const role = profile.roles.includes('marksman') ? 'marksman' : profile.roles[0] ?? 'specialist';
+  const keystone = (KEYSTONE_FITS[role] ?? KEYSTONE_FITS.specialist)
+    .find((key) => key !== 'FirstStrike' || profile.damageType === 'magic') ?? 'Conqueror';
+  const primary = runeTrees(data).find((tree) => tree.keystones.some((rune) => rune.key === keystone));
+  let secondary = SECONDARY_BY_ROLE[role] ?? 'Precision';
+  if (primary?.key === secondary) secondary = secondary === 'Inspiration' ? 'Resolve' : 'Inspiration';
+  return { keystone, secondary };
+}
+
+export function validateRunes(data, runes) {
+  if (!runes || typeof runes !== 'object') return 'Bảng ngọc không hợp lệ.';
+  const trees = runeTrees(data);
+  const primary = trees.find((tree) => tree.keystones.some((rune) => rune.key === runes.keystone));
+  if (!primary) return 'Ngọc chính không hợp lệ.';
+  if (!trees.some((tree) => tree.key === runes.secondary) || runes.secondary === primary.key) return 'Nhánh phụ phải khác nhánh chính.';
+  return null;
+}
+
+// Names of the full page (keystone, three minor runes, two secondary runes) for display.
+export function runePage(data, runes) {
+  const trees = runeTrees(data);
+  const primary = trees.find((tree) => tree.keystones.some((rune) => rune.key === runes?.keystone));
+  const secondary = trees.find((tree) => tree.key === runes?.secondary);
+  if (!primary || !secondary) return null;
+  return {
+    primary: primary.name,
+    keystone: primary.keystones.find((rune) => rune.key === runes.keystone).name,
+    minors: primary.slots.map((slot) => slot[0].name),
+    secondary: secondary.name,
+    secondaryRunes: secondary.slots.slice(0, 2).map((slot) => slot[0].name),
+  };
+}
+
+function runeModifiers(data, profile, runes) {
+  const mods = { burst: 0, dps: 0, hp: 0, heal: 0, cc: 0 };
+  if (!runes) return { mods, fit: false, keystone: null };
+  const fit = keystoneFit(profile, runes.keystone);
+  for (const [stat, value] of Object.entries(KEYSTONE_EFFECTS[runes.keystone] ?? {})) mods[stat] += value * (fit ? 1 : 0.4);
+  for (const [stat, value] of Object.entries(SECONDARY_EFFECTS[runes.secondary] ?? {})) mods[stat] += value;
+  return { mods, fit, keystone: runes.keystone };
+}
 
 // How strongly a subclass is designed to beat another (Riot class design, used one way only; the
 // score is attacker-vs-defender minus defender-vs-attacker).
@@ -65,7 +154,7 @@ const ROLE_COUNTERS = {
   specialist: {},
 };
 
-const LANE_INCOME = { top: 380, jungle: 360, mid: 400, bottom: 420, support: 240 };
+export const LANE_INCOME = { top: 380, jungle: 360, mid: 400, bottom: 420, support: 240 };
 const LEVEL_BY_MINUTE = [
   [0, 1], [1.5, 2], [2.5, 3], [4, 4], [5.5, 5], [7, 6], [8.5, 7], [10, 8], [11.5, 9], [13, 10],
   [15, 11], [17, 12], [19, 13], [21.5, 14], [24, 15], [27, 16], [30, 17], [34, 18],
@@ -79,10 +168,10 @@ const STAT_GOLD = {
   hpRegen: 3, manaRegen: 5,
 };
 
-const clamp = (value, min = -1, max = 1) => Math.min(max, Math.max(min, value));
-const round = (value) => Math.round(value);
-const ratioScore = (mine, theirs, base = 3) => clamp(Math.log(Math.max(mine, 1e-6) / Math.max(theirs, 1e-6)) / Math.log(base));
-const formatTime = (minutes) => {
+export const clamp = (value, min = -1, max = 1) => Math.min(max, Math.max(min, value));
+export const round = (value) => Math.round(value);
+export const ratioScore = (mine, theirs, base = 3) => clamp(Math.log(Math.max(mine, 1e-6) / Math.max(theirs, 1e-6)) / Math.log(base));
+export const formatTime = (minutes) => {
   const seconds = Math.round(minutes * 60);
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 };
@@ -111,14 +200,20 @@ function pickValue(values, rank, level) {
   return values[clamp(rank - 1, 0, values.length - 1)];
 }
 
-export function createBattleData(combat) {
+// `extras` carries data/cosmetics.json (runes, skins, wards) and data/champion-balance.json.
+export function createBattleData(combat, extras = {}) {
   const data = {
     version: combat.version,
     champions: combat.champions,
     items: combat.items,
     itemsById: new Map(combat.items.map((item) => [item.id, item])),
     scaling: new Map(),
+    runes: extras.cosmetics?.runes ?? [],
+    skins: extras.cosmetics?.skins ?? {},
+    wards: extras.cosmetics?.wards ?? [],
+    balance: extras.balance ?? {},
   };
+  data.keystoneNames = Object.fromEntries(data.runes.flatMap((tree) => tree.keystones.map((rune) => [rune.key, rune.name])));
   // Scaling index: strength with a full build at 18 relative to strength at level 6 with one item.
   const dummy = (level) => ({ hp: 600 + 95 * (level - 1), armor: 30 + 4.5 * (level - 1), mr: 30 + 2 * (level - 1) });
   const indexes = [];
@@ -146,7 +241,7 @@ export function scalingLabel(data, championId) {
 
 // ---------- Items ----------
 
-function primaryRole(profile) {
+export function primaryRole(profile) {
   return profile.roles[0] ?? 'specialist';
 }
 
@@ -173,6 +268,8 @@ function statWeights(profile) {
 
 function roleWeights(role, profile) {
   const magic = profile.damageType === 'magic';
+  // Catchers whose kit is mostly damage (Zyra, Morgana) build like mages in the real game.
+  if (role === 'catcher' && magic && profile.tags?.[0] === 'Mage') role = 'burst';
   const weights = {
     marksman: { ad: 1, attackSpeed: 1, crit: 1.2, critDamage: 1, lifesteal: 0.5, armorPen: 0.6, moveSpeed: 0.2, moveSpeedPercent: 0.3 },
     assassin: magic
@@ -323,7 +420,7 @@ export function abilityRanks(profile, level) {
   return ranks;
 }
 
-function itemsOwned(data, itemIds, gold) {
+export function itemsOwned(data, itemIds, gold) {
   let budget = Math.max(0, gold - 500);
   const owned = [];
   for (const id of itemIds) {
@@ -386,6 +483,11 @@ export function championState(data, unit, level, gold, buffs = 1) {
     range: profile.stats.range,
   };
   state.bonusHp = state.hp - baseHp;
+  state.runes = unit.runes ?? recommendRunes(data, unit.championId);
+  state.rune = runeModifiers(data, profile, state.runes);
+  state.runeName = data.keystoneNames?.[state.runes.keystone] ?? state.runes.keystone;
+  // Balance factor from scripts/balance-champions.js keeps off-meta champions playable.
+  state.power = data.balance?.[unit.championId] ?? 1;
   state.abilities = profile.abilities
     .map((ability) => ({ ability, rank: ability.key === 'P' ? 0 : state.ranks[ability.key] }))
     .filter(({ ability, rank }) => ability.key === 'P' || rank > 0);
@@ -526,10 +628,16 @@ export function combatProfile(state, enemy) {
   const reviveMultiplier = tricks.some((trick) => trick.startsWith('hồi sinh')) ? 1.3 : 1;
   const reduction = state.abilities.some(({ ability }) => ability.flags.damageReduction) ? 1.12 : 1;
   const strongest = parts.reduce((top, part) => (part.damage > (top?.damage ?? 0) ? part : top), null);
+  const mods = state.rune?.mods ?? { burst: 0, dps: 0, hp: 0, heal: 0, cc: 0 };
+  const power = state.power ?? 1;
   return {
-    burst, dps, auto, combo, trueOrPercent, cc, tricks, shield, heal, reviveMultiplier, reduction,
+    burst: burst * (1 + mods.burst) * power,
+    dps: dps * (1 + mods.dps) * power,
+    auto, combo, trueOrPercent, tricks, shield, reviveMultiplier, reduction,
+    cc: { ...cc, seconds: cc.seconds * (1 + mods.cc) },
+    heal: heal * (1 + mods.heal) + state.hp * mods.heal * 0.01,
     strongest: strongest?.damage ? strongest.entry.ability.name : null,
-    effectiveHp: (state.hp + shield) * reviveMultiplier * reduction,
+    effectiveHp: (state.hp + shield) * reviveMultiplier * reduction * (1 + mods.hp) * power,
   };
 }
 
@@ -566,7 +674,7 @@ export function duel(first, second) {
   return { score: ratioScore(secondKills, firstKills, 4), firstKills, secondKills, firstOffense, secondOffense };
 }
 
-function soloPower(state, dummy) {
+export function soloPower(state, dummy) {
   const target = { ...dummy, mobility: 0, abilities: [], effects: new Set(), tenacity: 0, spell: 'flash', profile: { melee: true } };
   const offense = combatProfile(state, target);
   const durability = state.hp * (1 + (state.armor + state.mr) / 200) + offense.shield + offense.heal * 5;
@@ -648,7 +756,7 @@ function averageCooldown(state) {
   return basics.reduce((sum, entry) => sum + effectiveCooldown(state, entry), 0) / basics.length;
 }
 
-function maxRange(state) {
+export function maxRange(state) {
   return Math.max(state.range, ...state.abilities
     .filter(({ ability }) => ability.damage.length && ability.range < 3000)
     .map(({ ability }) => ability.range));
@@ -761,6 +869,10 @@ function itemGroup(data, a, b) {
   };
 }
 
+function runeName(state) {
+  return state.runeName ?? state.rune?.keystone ?? 'mặc định';
+}
+
 function spellGroup(a, b, fight) {
   const value = (state, enemy, offense, enemyOffense) => {
     if (state.spell === 'ignite') return 0.15 + (enemyOffense.heal > 15 ? 0.35 : 0) + (offense.burst > enemyOffense.effectiveHp * 0.7 ? 0.2 : 0);
@@ -770,10 +882,17 @@ function spellGroup(a, b, fight) {
     if (state.spell === 'smite') return 0.25;
     return 0;
   };
-  const score = clamp(value(a, b, fight.firstOffense, fight.secondOffense) - value(b, a, fight.secondOffense, fight.firstOffense));
+  const runeValue = (state) => (state.rune?.fit ? 0.25 : state.rune?.keystone ? -0.15 : 0);
+  const spellScore = value(a, b, fight.firstOffense, fight.secondOffense) - value(b, a, fight.secondOffense, fight.firstOffense);
+  const runeScore = runeValue(a) - runeValue(b);
+  const score = clamp(spellScore + runeScore);
   const [winner] = names(a, b, score);
   const state = score >= 0 ? a : b;
-  return { score, why: `${winner} dùng Tốc Biến + ${SPELL_LABELS[state.spell]} hợp kèo hơn` };
+  if (Math.abs(runeScore) > Math.abs(spellScore)) {
+    const loser = score >= 0 ? b : a;
+    return { score, why: `${winner} chọn ngọc ${runeName(state)} hợp tướng${loser.rune?.fit ? '' : `, còn ${loser.name} dùng ${runeName(loser)} không hợp`}` };
+  }
+  return { score, why: `${winner} dùng Tốc Biến + ${SPELL_LABELS[state.spell] ?? state.spell} hợp kèo hơn` };
 }
 
 function environmentGroup(a, b, context) {
@@ -784,6 +903,10 @@ function environmentGroup(a, b, context) {
     }
     if (context === 'skirmish') return state.mobility * 0.15 + (['catcher', 'assassin', 'diver'].includes(role) ? 0.2 : 0);
     if (context === 'siege') return (state.profile.melee ? -0.1 : 0.15) + (role === 'artillery' ? 0.25 : role === 'marksman' ? 0.15 : 0);
+    if (context === 'aram') {
+      return (state.profile.melee ? -0.08 : 0.1) + (role === 'artillery' ? 0.3 : role === 'battlemage' ? 0.15 : 0)
+        + state.abilities.filter(({ ability }) => ability.aoe && ability.damage.length).length * 0.06;
+    }
     if (context === 'objective') return state.abilities.filter(({ ability }) => ability.aoe && ability.damage.length).length * 0.08 + (state.spell === 'smite' ? 0.2 : 0);
     return state.abilities.filter(({ ability }) => ability.aoe && (ability.damage.length || Object.keys(ability.cc).length)).length * 0.08;
   };
@@ -795,6 +918,7 @@ function environmentGroup(a, b, context) {
     objective: 'giao tranh trong hang mục tiêu chật hẹp: lợi cho sát thương diện rộng và Trừng Phạt',
     teamfight: 'giao tranh tổng: lợi cho kỹ năng diện rộng',
     siege: 'công/thủ trụ: lợi cho tướng đánh xa, cấu rỉa và xạ thủ',
+    aram: 'Vực Gió Hú một đường hẹp: lợi cho cấu rỉa tầm xa và kỹ năng diện rộng',
   }[context];
   return { score, why: `${winner} hợp điều kiện hơn (${text})` };
 }
@@ -826,7 +950,7 @@ function counterGroup(data, a, b, fight, phase) {
   return { score, why: list[0] ?? 'Không có quan hệ khắc chế rõ ràng', rules: { a: forA, b: forB } };
 }
 
-function laneGroups(data, a, b, phase, context) {
+export function laneGroups(data, a, b, phase, context) {
   const fight = duel(a, b);
   const counter = counterGroup(data, a, b, fight, phase);
   return {
@@ -850,11 +974,11 @@ function laneGroups(data, a, b, phase, context) {
   };
 }
 
-function weighted(groups) {
+export function weighted(groups) {
   return GROUPS.reduce((sum, group) => sum + (groups[group.key]?.score ?? 0) * group.weight, 0) / 100;
 }
 
-function topReasons(groups, total, count = 3) {
+export function topReasons(groups, total, count = 3) {
   const side = Math.sign(total) || 1;
   return GROUPS
     .map((group) => ({ ...group, ...groups[group.key], contribution: (groups[group.key]?.score ?? 0) * group.weight }))
@@ -864,7 +988,7 @@ function topReasons(groups, total, count = 3) {
     .map((group) => `${group.label}: ${group.why}`);
 }
 
-function groupTable(groups) {
+export function groupTable(groups) {
   return GROUPS.map((group) => ({
     key: group.key,
     label: group.label,
@@ -892,10 +1016,10 @@ function teamArchetype(states) {
   return Object.entries(counts).sort((first, second) => second[1] - first[1])[0][0];
 }
 
-const ARCHETYPE_LABELS = { engage: 'mở giao tranh', poke: 'cấu rỉa', protect: 'bảo kê xạ thủ', pick: 'bắt lẻ', dive: 'lao vào hậu phương' };
+export const ARCHETYPE_LABELS = { engage: 'mở giao tranh', poke: 'cấu rỉa', protect: 'bảo kê xạ thủ', pick: 'bắt lẻ', dive: 'lao vào hậu phương' };
 const ARCHETYPE_BEATS = { engage: ['poke', 'pick'], poke: ['protect', 'dive'], protect: ['dive', 'pick'], pick: ['poke'], dive: ['poke', 'engage'] };
 
-function strategyGroup(teamA, teamB, nameA, nameB) {
+export function strategyGroup(teamA, teamB, nameA, nameB) {
   const archetypeA = teamArchetype(teamA);
   const archetypeB = teamArchetype(teamB);
   const score = ARCHETYPE_BEATS[archetypeA].includes(archetypeB) ? 0.6 : ARCHETYPE_BEATS[archetypeB].includes(archetypeA) ? -0.6 : 0;
@@ -904,7 +1028,7 @@ function strategyGroup(teamA, teamB, nameA, nameB) {
   return { score, why: `Đội hình ${ARCHETYPE_LABELS[winnerType]} của ${winner} khắc đội hình ${ARCHETYPE_LABELS[loserType]}`, archetypes: [archetypeA, archetypeB] };
 }
 
-function frontline(state) {
+export function frontline(state) {
   return ['vanguard', 'warden', 'juggernaut', 'diver'].includes(primaryRole(state.profile)) || state.hp > 2600;
 }
 
@@ -941,7 +1065,7 @@ function teamWipeTime(team, enemies, objectiveBonus) {
   return { time: Math.max(1, (enemyHp - burst * 0.75) / effectiveDps + 1), disabled, dps, burst };
 }
 
-function teamGroups(data, teamA, teamB, phase, context, buffs, labels) {
+export function teamGroups(data, teamA, teamB, phase, context, buffs, labels) {
   const wipeA = teamWipeTime(teamA, teamB, buffs.a);
   const wipeB = teamWipeTime(teamB, teamA, buffs.b);
   const matchupScore = ratioScore(wipeB.time, wipeA.time, 3);
@@ -978,567 +1102,12 @@ function teamGroups(data, teamA, teamB, phase, context, buffs, labels) {
   return { groups, wipeA, wipeB };
 }
 
-// ---------- Game simulation ----------
-
-function phaseOf(minute) {
+// The match timeline lives in src/simulation.js; it is re-exported here for existing imports.
+export function phaseOf(minute) {
   return minute < 14 ? 'early' : minute < 25 ? 'mid' : 'late';
 }
 
-function laneLabel(lane) {
-  return LANE_LABELS[lane];
-}
-
-export function simulateGame(data, setup) {
-  const sides = ['blue', 'red'];
-  const label = { blue: setup.blue.name, red: setup.red.name };
-  const units = {};
-  for (const side of sides) {
-    units[side] = LANES.map((lane) => {
-      const championId = setup[side].lanes[lane];
-      return { championId, lane, items: setup[side].items[championId], bonusGold: 0, bonusLevel: 0 };
-    });
-  }
-  const kills = { blue: 0, red: 0 };
-  const towers = { blue: 0, red: 0 };
-  const dragons = { blue: 0, red: 0 };
-  const objectives = { blue: [], red: [] };
-  const buffs = { blue: 1, red: 1 };
-  const events = [];
-  const states = (side, minute, indexes = [0, 1, 2, 3, 4]) => indexes.map((index) => {
-    const unit = units[side][index];
-    const supportPenalty = unit.lane === 'support' ? 1 : 0;
-    const level = clamp(levelAtMinute(minute) - supportPenalty + unit.bonusLevel, 1, 18);
-    const gold = 500 + LANE_INCOME[unit.lane] * minute + unit.bonusGold;
-    return championState(data, unit, level, gold, buffs[side]);
-  });
-  const teamGold = (side, minute) => units[side].reduce((sum, unit) => sum + 500 + LANE_INCOME[unit.lane] * minute + unit.bonusGold, 0);
-  const award = (side, indexes, gold) => {
-    for (const index of indexes) units[side][index].bonusGold += gold / indexes.length;
-  };
-  // ---- Commentary lines between the big events (one every 20 in-game seconds, ~5 real seconds) ----
-  const NOTE_STEP = 1 / 3;
-  const LANE_CS = { top: 7.4, jungle: 5.6, mid: 7.8, bottom: 8.4, support: 1.2 };
-  const SPOTS = ['sông trên', 'sông dưới', 'bụi cỏ giữa đường', 'rừng đối phương', 'cửa hang Rồng', 'cửa hang Baron', 'bụi tam giác đường dưới', 'rừng nhà'];
-  const CAMPS = ['Bùa Xanh', 'Bùa Đỏ', 'bãi Chim', 'bãi Sói', 'bãi Golem', 'bãi Cóc'];
-  const unitGold = (side, index, minute) => 500 + LANE_INCOME[units[side][index].lane] * minute + units[side][index].bonusGold;
-  const unitName = (side, index) => `${data.champions[units[side][index].championId].name} (${label[side]})`;
-  const itemsDone = Object.fromEntries(sides.map((side) => [side, [0, 0, 0, 0, 0]]));
-  const levelsDone = Object.fromEntries(sides.map((side) => [side, [1, 1, 1, 1, 1]]));
-  const noteQueue = [];
-  let noteCursor = 0;
-  let flavor = 0;
-  const trackProgress = (minute) => {
-    for (const side of sides) {
-      units[side].forEach((unit, index) => {
-        const done = itemsOwned(data, unit.items ?? [], unitGold(side, index, minute)).filter(({ fraction }) => fraction >= 1);
-        for (const { item } of done.slice(itemsDone[side][index])) {
-          noteQueue.push(item.boots ? `${unitName(side, index)} mua ${item.name}.` : `${unitName(side, index)} hoàn thành ${item.name} (món thứ ${done.indexOf(done.find((entry) => entry.item === item)) + 1}).`);
-        }
-        itemsDone[side][index] = Math.max(itemsDone[side][index], done.length);
-        const level = clamp(levelAtMinute(minute) - (unit.lane === 'support' ? 1 : 0) + unit.bonusLevel, 1, 18);
-        for (const milestone of [6, 11, 16]) {
-          if (levelsDone[side][index] < milestone && level >= milestone) {
-            noteQueue.push(`${unitName(side, index)} lên cấp ${milestone}${milestone === 6 ? ', mở khoá chiêu cuối' : ', nâng cấp chiêu cuối'}.`);
-          }
-        }
-        levelsDone[side][index] = Math.max(levelsDone[side][index], level);
-      });
-    }
-  };
-  const flavorLine = (minute) => {
-    flavor += 1;
-    const side = flavor % 2 ? 'blue' : 'red';
-    const index = (flavor * 3 + Math.floor(minute)) % 5;
-    const unit = units[side][index];
-    const name = unitName(side, index);
-    const lead = teamGold('blue', minute) - teamGold('red', minute);
-    const lines = [
-      () => (unit.lane === 'support' || unit.lane === 'jungle'
-        ? `${unitName(side, 4)} cắm mắt ở ${SPOTS[(flavor + index) % SPOTS.length]}.`
-        : `${name} farm ổn định, đã có ~${round(minute * LANE_CS[unit.lane] + unit.bonusGold / 45)} lính.`),
-      () => (Math.abs(lead) < 600 ? `Vàng hai đội gần như ngang nhau (${(teamGold('blue', minute) / 1000).toFixed(1)}k – ${(teamGold('red', minute) / 1000).toFixed(1)}k).`
-        : `${label[lead > 0 ? 'blue' : 'red']} đang dẫn ${(Math.abs(lead) / 1000).toFixed(1)}k vàng.`),
-      () => (minute < 14 ? `${unitName(side, 1)} dọn ${CAMPS[(flavor + Math.floor(minute)) % CAMPS.length]}.` : `${name} đẩy lính đường bên rồi rút về.`),
-      () => (minute < 4 ? `${name} cấu máu đối thủ ở đường ${laneLabel(unit.lane === 'support' ? 'bottom' : unit.lane)}.` : `${name} về nhà mua đồ.`),
-      () => (kills.blue + kills.red ? `Tỉ số hạ gục: ${label.blue} ${kills.blue} – ${kills.red} ${label.red}.` : `Chưa có mạng hạ gục nào, hai đội chơi chắc chắn.`),
-      () => (towers.blue + towers.red ? `Công trình đã phá: ${label.blue} ${towers.blue}/11 – ${label.red} ${towers.red}/11. Rồng: ${dragons.blue}–${dragons.red}.`
-        : `${name} (${scalingLabel(data, unit.championId).toLowerCase()}) chờ thời điểm của mình.`),
-      () => `${unitName(side, (index + 2) % 5)} đảo đường tìm cơ hội hỗ trợ đồng đội.`,
-    ];
-    return lines[flavor % lines.length]();
-  };
-  const previewLine = (event) => {
-    const title = event.title ?? '';
-    if (event.kind === 'end') return `${label[event.winner]} dồn toàn lực tràn vào căn cứ đối phương…`;
-    if (event.kind === 'gank') return `${title.replace('Gank · ', '')} lặng lẽ di chuyển trong rừng…`;
-    if (event.kind === 'pick') return 'Hai đội tranh giành tầm nhìn quanh sông, ai đó đang đứng quá xa đồng đội…';
-    if (event.kind === 'tower') return 'Mảnh giáp trụ sắp hết hạn (14:00), các đường dồn lính lên trụ.';
-    if (event.kind === 'lane') return title.includes('cấp 6') ? 'Các tướng sắp chạm cấp 6, chiêu cuối sẵn sàng.' : 'Lính đã tới đường, các tướng bắt đầu trao đổi chiêu.';
-    if (title.includes('Ngàn Tuổi')) return 'Rồng Ngàn Tuổi xuất hiện! Cả hai đội tụ về hang Rồng…';
-    if (title.includes('Baron')) return 'Hai đội tụ quanh hang Baron, tầm nhìn bị dọn sạch…';
-    if (title.includes('Rồng')) return 'Rồng sắp xuất hiện, hai đội kéo về đường dưới…';
-    if (title.includes('Sứ Giả')) return 'Sứ Giả Khe Nứt đã xuất hiện, các tướng đường trên di chuyển về sông…';
-    if (title.includes('Ấu Trùng')) return 'Ấu Trùng Hư Không đã xuất hiện ở sông trên…';
-    if (title.includes('công trụ')) return `${title.replace(' công trụ', '')} gom lính siêu cấp, chuẩn bị công trụ…`;
-    if (event.kind === 'fight') return 'Hai đội dàn trận giữa bản đồ, giao tranh sắp nổ ra…';
-    return '';
-  };
-  const fillNotes = (until, upcoming) => {
-    const points = [];
-    for (let at = noteCursor + NOTE_STEP; at < until - 0.15; at += NOTE_STEP) points.push(at);
-    points.forEach((at, position) => {
-      trackProgress(at);
-      const preview = position === points.length - 1 ? previewLine(upcoming) : '';
-      const queued = noteQueue.splice(0, noteQueue.length > 6 ? 3 : noteQueue.length > 3 ? 2 : 1).join(' ');
-      const text = preview || queued || flavorLine(at);
-      events.push({
-        kind: 'note', title: '', matchup: '', winner: null, score: 0, outcome: text, reasons: [], groups: [],
-        time: formatTime(at), minute: Math.round(at * 100) / 100,
-        kills: { ...kills }, towers: { ...towers },
-        gold: { blue: round(teamGold('blue', at)), red: round(teamGold('red', at)) },
-      });
-    });
-    noteCursor = Math.max(noteCursor, until);
-  };
-  // Commentary between two events describes the game as it stood after the earlier one.
-  const snapshot = () => ({
-    kills: { ...kills }, towers: { ...towers }, dragons: { ...dragons },
-    units: sides.flatMap((side) => units[side].map((unit) => [unit.bonusGold, unit.bonusLevel])),
-  });
-  const restore = (saved) => {
-    Object.assign(kills, saved.kills);
-    Object.assign(towers, saved.towers);
-    Object.assign(dragons, saved.dragons);
-    sides.flatMap((side) => units[side]).forEach((unit, index) => { [unit.bonusGold, unit.bonusLevel] = saved.units[index]; });
-  };
-  let lastSnapshot = snapshot();
-  const push = (event, minute) => {
-    const current = snapshot();
-    restore(lastSnapshot);
-    fillNotes(minute, event);
-    restore(current);
-    events.push({
-      ...event,
-      time: formatTime(minute),
-      minute: Math.round(minute * 100) / 100,
-      kills: { ...kills },
-      towers: { ...towers },
-      gold: { blue: round(teamGold('blue', minute)), red: round(teamGold('red', minute)) },
-    });
-    lastSnapshot = snapshot();
-  };
-  const winnerOf = (score) => (score > 0.02 ? 'blue' : score < -0.02 ? 'red' : null);
-  const other = (side) => (side === 'blue' ? 'red' : 'blue');
-
-  const sideIndexes = [0, 1, 2, 3, 4];
-  const laneIndexes = { top: [0], jungle: [1], mid: [2], bottom: [3, 4] };
-  const laneResults = {};
-  const baronUntil = { blue: -1, red: -1 };
-  let result = null;
-  // Structures fall in order: outer, inner and inhibitor towers (9), then the two nexus towers.
-  const towerCap = (minute) => (minute < 14 ? 3 : minute < 20 ? 5 : minute < 25 ? 8 : 11);
-  // Towers a won fight converts into, by how clearly it was won.
-  const pushPower = (margin) => (margin >= 0.36 ? 3 : margin >= 0.24 ? 2 : margin >= 0.1 ? 1 : 0);
-  // Deeper structures need a clearer win: inner towers, inhibitor towers and nexus towers.
-  const towerNeed = (next) => (next <= 3 ? 0 : 0.03 * (next - 3) + (next >= 10 ? 0.03 : 0));
-  const takeTowers = (side, minute, count, margin = 1) => {
-    const before = towers[side];
-    for (let index = 0; index < count; index += 1) {
-      const next = towers[side] + 1;
-      if (next > towerCap(minute) || margin < towerNeed(next)) break;
-      towers[side] = next;
-    }
-    const taken = towers[side] - before;
-    if (taken > 0) award(side, sideIndexes, taken * 600);
-    return taken;
-  };
-  const towerText = (side, taken) => {
-    if (taken <= 0) return '';
-    const after = towers[side];
-    if (after >= 11) return ' Hai trụ nhà chính đã sụp đổ!';
-    if (after >= 9) return ` Phá ${taken} trụ, mở toang nhà lính (đã phá ${after}/11 công trình).`;
-    return ` Phá ${taken} trụ (đã phá ${after}/11 công trình).`;
-  };
-
-  const laneScore = (lane, indexes, minute, context = 'lane') => {
-    const blueStates = states('blue', minute, indexes);
-    const redStates = states('red', minute, indexes);
-    let groups;
-    if (indexes.length === 1) {
-      groups = laneGroups(data, blueStates[0], redStates[0], phaseOf(minute), context).groups;
-    } else {
-      const pairOne = laneGroups(data, blueStates[0], redStates[0], phaseOf(minute), context).groups;
-      const pairTwo = laneGroups(data, blueStates[1], redStates[1], phaseOf(minute), context).groups;
-      const twoVsTwo = teamGroups(data, blueStates, redStates, phaseOf(minute), context, { a: 1, b: 1 }, { a: label.blue, b: label.red });
-      groups = {};
-      for (const group of GROUPS) {
-        const combined = (pairOne[group.key].score + pairTwo[group.key].score) / 2;
-        const source = group.key === 'matchup' || group.key === 'strategy' ? twoVsTwo.groups[group.key]
-          : Math.abs(pairOne[group.key].score) >= Math.abs(pairTwo[group.key].score) ? pairOne[group.key] : pairTwo[group.key];
-        const score = group.key === 'matchup' ? twoVsTwo.groups.matchup.score : combined;
-        groups[group.key] = { score, why: Math.sign(source.score) === Math.sign(score) ? source.why : '' };
-      }
-    }
-    return {
-      groups,
-      score: weighted(groups),
-      blueNames: blueStates.map((state) => state.name).join(' + '),
-      redNames: redStates.map((state) => state.name).join(' + '),
-    };
-  };
-
-  // ---- 0:00 Team overview ----
-  const overview = () => {
-    const blueStates = states('blue', 18);
-    const redStates = states('red', 18);
-    const strategy = strategyGroup(blueStates, redStates, label.blue, label.red);
-    const scalingOf = (side) => units[side].reduce((sum, unit) => sum + (data.scaling.get(unit.championId) ?? data.scalingMedian), 0) / 5;
-    const timing = (side) => {
-      const value = scalingOf(side);
-      return value <= data.scalingLow * 1.04 ? 'đầu trận' : value >= data.scalingHigh * 0.97 ? 'cuối trận' : 'giữa trận';
-    };
-    const reasons = sides.map((side, index) => `${label[side]}: đội hình ${ARCHETYPE_LABELS[strategy.archetypes[index]]}, mạnh nhất ${timing(side)} (${units[side].map((unit) => `${data.champions[unit.championId].name} – ${scalingLabel(data, unit.championId).toLowerCase()}`).join(', ')})`);
-    reasons.push(`Chiến thuật: ${strategy.why}`);
-    push({ kind: 'info', title: 'Trận đấu bắt đầu', matchup: `${blueStates.map((state) => state.name).join(', ')} vs ${redStates.map((state) => state.name).join(', ')}`, winner: null, score: 0, outcome: 'Hai đội rời bệ đá cổ, lính đầu tiên xuất hiện lúc 0:30.', reasons, groups: [] }, 0);
-  };
-
-  // ---- 1:30 Jungle start: clear speed against camps ----
-  const jungleStart = (minute) => {
-    const camp = { hp: 1500, armor: 20, mr: 20 };
-    const clear = (side) => {
-      const state = states(side, 3, [1])[0];
-      const target = { ...camp, mobility: 0, abilities: [], effects: new Set(), tenacity: 0, spell: 'flash', profile: { melee: true } };
-      const offense = combatProfile(state, target);
-      const aoe = state.abilities.filter(({ ability }) => ability.aoe && ability.damage.length).length;
-      return { state, power: (offense.dps * (1 + 0.25 * aoe) + offense.burst / 6) * (1 + offense.heal / 200), aoe };
-    };
-    const blue = clear('blue');
-    const red = clear('red');
-    const score = ratioScore(blue.power, red.power, 2.5) * 0.5;
-    const winner = winnerOf(score);
-    if (winner) award(winner, [1], 150);
-    const fast = winner === 'blue' ? blue : red;
-    const slow = winner === 'blue' ? red : blue;
-    push({
-      kind: 'jungle',
-      title: 'Khởi đầu rừng',
-      matchup: `${blue.state.name} vs ${red.state.name}`,
-      winner,
-      score: Math.round(score * 100) / 100,
-      outcome: winner ? `${fast.state.name} dọn bãi quái nhanh hơn, lên cấp 3 trước ${slow.state.name}.` : 'Hai người đi rừng dọn rừng với tốc độ ngang nhau.',
-      reasons: winner ? [
-        `Tốc độ dọn rừng: ${fast.state.name} ~${round(fast.power)} so với ~${round(slow.power)} sát thương/giây lên quái`,
-        `${fast.state.name} có ${fast.aoe} kỹ năng diện rộng${fast.aoe > slow.aoe ? `, nhiều hơn ${slow.state.name}` : ''}`,
-      ] : [],
-      groups: [],
-    }, minute);
-  };
-
-  // ---- Laning: one event per lane pair ----
-  const laneEvents = (minute, title, withKills) => {
-    for (const [lane, indexes] of Object.entries(laneIndexes)) {
-      const context = lane === 'jungle' ? 'skirmish' : 'lane';
-      const { groups, score, blueNames, redNames } = laneScore(lane, indexes, minute, context);
-      const winner = winnerOf(score);
-      let outcome;
-      if (!winner) {
-        outcome = 'Kèo cân bằng, hai bên chia đều lính và kinh nghiệm.';
-      } else {
-        const winnerNames = winner === 'blue' ? blueNames : redNames;
-        const loserNames = winner === 'blue' ? redNames : blueNames;
-        const margin = Math.abs(score);
-        if (withKills && margin >= 0.12) {
-          kills[winner] += 1;
-          award(winner, indexes, 300);
-          outcome = lane === 'jungle'
-            ? `${winnerNames} thắng giao tranh trong rừng và hạ gục ${loserNames}.`
-            : `${winnerNames} tung chiêu cuối hạ gục ${loserNames}.`;
-        } else {
-          outcome = lane === 'jungle'
-            ? `${winnerNames} dọn rừng nhanh hơn và cướp bãi quái của ${loserNames}.`
-            : `${winnerNames} ép đường, ăn nhiều lính hơn ${loserNames}.`;
-        }
-        award(winner, indexes, 450 * margin + 100);
-        if (margin >= 0.2 && withKills) units[winner].forEach((unit, index) => { if (indexes.includes(index)) unit.bonusLevel = 1; });
-      }
-      laneResults[lane] = (laneResults[lane] ?? 0) + score;
-      const curve = withKills && indexes.length === 1
-        ? laneCurve(data, units.blue[indexes[0]], units.red[indexes[0]])
-        : null;
-      push({
-        kind: 'lane',
-        curve,
-        curveText: curve ? curveText(curve, blueNames, redNames) : null,
-        title: `${title} · ${lane === 'bottom' ? 'Đường dưới' : laneLabel(lane)}`,
-        matchup: `${blueNames} vs ${redNames}`,
-        winner,
-        score: Math.round(score * 100) / 100,
-        outcome,
-        reasons: winner ? topReasons(groups, score) : [],
-        groups: groupTable(groups),
-      }, minute);
-      minute += 0.25;
-    }
-  };
-
-  // ---- Ganks: a jungler hits the enemy lane where the 2v1 is most favourable ----
-  const gank = (side, minute) => {
-    const enemy = other(side);
-    const jungler = states(side, minute, [1])[0];
-    let best = null;
-    for (const [index, lane] of [[0, 'top'], [2, 'mid'], [3, 'bottom']]) {
-      const ally = states(side, minute, [index])[0];
-      const target = states(enemy, minute, [index])[0];
-      const allyCc = combatProfile(ally, target).cc.seconds;
-      const gankProfile = combatProfile(jungler, target);
-      const escape = target.mobility * 0.6 + (target.profile.melee ? 0 : 0.2) + combatProfile(target, jungler).tricks.length * 0.3;
-      const killTime = target.hp / Math.max(1, combatProfile(ally, target).dps + gankProfile.dps);
-      const power = (gankProfile.cc.seconds + allyCc) * 0.6 + gankProfile.burst / target.hp - escape - killTime / 8 + jungler.mobility * 0.2;
-      if (!best || power > best.power) best = { power, index, lane, ally, target, gank: gankProfile, escape };
-    }
-    const success = best.power > 0.6;
-    let outcome;
-    if (success) {
-      kills[side] += 1;
-      award(side, [1, best.index], 300);
-      outcome = `${jungler.name} gank ${laneLabel(best.lane)} cùng ${best.ally.name}: ${best.target.name} bị hạ gục.`;
-    } else {
-      award(enemy, [best.index], 150);
-      outcome = `${jungler.name} gank ${laneLabel(best.lane)} nhưng ${best.target.name} thoát được${best.target.mobility ? ' nhờ kỹ năng lướt' : ' bằng Tốc Biến'}.`;
-    }
-    const reasons = [
-      `Khống chế: ${jungler.name} ~${best.gank.cc.seconds.toFixed(1)}s${best.gank.cc.kinds.length ? ` (${best.gank.cc.kinds.map((kind) => CC_LABELS[kind] ?? kind).join(', ')})` : ''}`,
-      `Dồn sát thương: ${round(best.gank.burst)} so với ${round(best.target.hp)} máu của ${best.target.name}`,
-      `Khả năng thoát: ${best.target.name} có ${best.target.mobility} kỹ năng lướt${best.escape >= 0.8 ? ', rất khó bắt' : ''}`,
-    ];
-    push({ kind: 'gank', title: `Gank · ${jungler.name}`, matchup: `${jungler.name} + ${best.ally.name} vs ${best.target.name}`, winner: success ? side : enemy, score: success ? (side === 'blue' ? 0.5 : -0.5) : (side === 'blue' ? -0.2 : 0.2), outcome, reasons, groups: [] }, minute);
-  };
-
-  // ---- Outer towers at the end of laning (plates fall at 14:00) ----
-  const towerPush = (minute) => {
-    for (const [lane, indexes] of [['top', [0]], ['mid', [2]], ['bottom', [3, 4]]]) {
-      const { groups, score: raw, blueNames, redNames } = laneScore(lane, indexes, minute, 'siege');
-      const score = raw * 0.7 + clamp(laneResults[lane] ?? 0, -0.5, 0.5) * 0.3;
-      const winner = winnerOf(score);
-      let outcome = `Đường ${laneLabel(lane)} giằng co, trụ ngoài của cả hai bên vẫn đứng vững.`;
-      if (winner) {
-        const taken = takeTowers(winner, minute, 1, Math.abs(score));
-        award(winner, indexes, 160 * 3);
-        outcome = `${winner === 'blue' ? blueNames : redNames} ăn ${Math.min(5, 2 + round(Math.abs(score) * 10))} mảnh giáp trụ${taken ? ' và phá trụ ngoài' : ''} đường ${laneLabel(lane)}.${taken ? towerText(winner, taken) : ''}`;
-      }
-      push({
-        kind: 'tower',
-        title: `Công trụ ngoài · ${laneLabel(lane)}`,
-        matchup: `${blueNames} vs ${redNames}`,
-        winner,
-        score: Math.round(score * 100) / 100,
-        outcome,
-        reasons: winner ? topReasons(groups, score) : [],
-        groups: groupTable(groups),
-      }, minute);
-      minute += 0.4;
-    }
-  };
-
-  // ---- Pick-offs: the side with better catch tools finds a lone target ----
-  const usedPicks = new Set();
-  const pickOff = (minute) => {
-    const attempt = (side) => {
-      const enemy = other(side);
-      const team = states(side, minute);
-      const foes = states(enemy, minute);
-      let best = null;
-      for (const target of foes) {
-        const escape = target.mobility * 0.6 + combatProfile(target, team[0]).tricks.length * 0.3 + (frontline(target) ? 0.6 : 0);
-        for (const hunter of team) {
-          if (usedPicks.has(`${hunter.name}>${target.name}`)) continue;
-          const profile = combatProfile(hunter, target);
-          const power = profile.cc.seconds * 0.5 + profile.burst / target.hp + maxRange(hunter) / 2500 - escape;
-          if (!best || power > best.power) best = { power, hunter, target, profile, escape };
-        }
-      }
-      return best;
-    };
-    const blue = attempt('blue');
-    const red = attempt('red');
-    const diff = (blue?.power ?? -9) - (red?.power ?? -9);
-    const side = (!blue && !red) || Math.abs(diff) < 0.15 ? null : diff > 0 ? 'blue' : 'red';
-    let outcome = 'Hai đội cắm mắt kiểm soát tầm nhìn cẩn thận, không ai bị bắt lẻ.';
-    let reasons = [];
-    if (side) {
-      const pick = side === 'blue' ? blue : red;
-      usedPicks.add(`${pick.hunter.name}>${pick.target.name}`);
-      kills[side] += 1;
-      award(side, sideIndexes, 400);
-      const taken = minute >= 18 ? takeTowers(side, minute, 1, 0.15) : 0;
-      outcome = `${pick.hunter.name} bắt lẻ ${pick.target.name} đang đi một mình${taken ? ', đội tận dụng lợi thế người để đẩy trụ.' : '.'}${towerText(side, taken)}`;
-      reasons = [
-        `Khống chế: ${pick.hunter.name} ~${pick.profile.cc.seconds.toFixed(1)}s${pick.profile.cc.kinds.length ? ` (${pick.profile.cc.kinds.map((kind) => CC_LABELS[kind] ?? kind).join(', ')})` : ''}`,
-        `Dồn sát thương: ${round(pick.profile.burst)} so với ${round(pick.target.hp)} máu của ${pick.target.name}`,
-        `${pick.target.name} có ${pick.target.mobility} kỹ năng lướt${frontline(pick.target) ? ', là tuyến trước nhưng vẫn bị bắt' : ''}`,
-      ];
-    }
-    push({ kind: 'pick', title: 'Bắt lẻ', matchup: side ? `${(side === 'blue' ? blue : red).hunter.name} vs ${(side === 'blue' ? blue : red).target.name}` : '', winner: side, score: side ? (side === 'blue' ? 0.4 : -0.4) : 0, outcome, reasons, groups: [] }, minute);
-    return side;
-  };
-
-  // ---- Team fights around objectives ----
-  const rewardText = {
-    dragon: 'lấy Rồng',
-    soul: 'lấy Rồng và Linh Hồn Rồng',
-    grubs: 'lấy Ấu Trùng Hư Không',
-    herald: 'lấy Sứ Giả, đẩy trụ',
-    baron: 'lấy Baron',
-    elder: 'lấy Rồng Ngàn Tuổi',
-    siege: 'công trụ thành công',
-    siegeHeld: 'ép sát chân trụ',
-    defend: 'thủ trụ thành công',
-    teamfight: 'thắng giao tranh và đẩy đường',
-  };
-  const teamFight = ({ minute, title, context, reward, indexes = sideIndexes, decisive = false }) => {
-    const blueStates = states('blue', minute, indexes);
-    const redStates = states('red', minute, indexes);
-    // Defenders fight under their own towers: the deeper the push, the stronger the defence.
-    const homeTurf = (side) => 1 + 0.07 * Math.max(0, towers[other(side)] - 3);
-    const fightBuffs = {
-      a: (minute <= baronUntil.blue ? 1.08 : 1) * homeTurf('blue'),
-      b: (minute <= baronUntil.red ? 1.08 : 1) * homeTurf('red'),
-    };
-    const { groups } = teamGroups(data, blueStates, redStates, phaseOf(minute), context, fightBuffs, { a: label.blue, b: label.red });
-    const goldLead = (teamGold('blue', minute) - teamGold('red', minute)) / 1000;
-    let score = weighted(groups);
-    // Gold already turned into items through the stats above; momentum adds a little more.
-    score += clamp(goldLead * 0.006, -0.05, 0.05);
-    let winner = winnerOf(score);
-    if (decisive && !winner) winner = score > 0 || (score === 0 && goldLead >= 0) ? 'blue' : 'red';
-    let outcome = 'Hai đội đánh giằng co, không ai chiếm được mục tiêu.';
-    if (winner) {
-      const loser = other(winner);
-      const margin = Math.abs(score);
-      const victims = clamp(Math.round(1 + margin * 12), 1, indexes.length);
-      const losses = clamp(Math.round((0.3 - margin) * 6), 0, victims - 1);
-      kills[winner] += victims;
-      kills[loser] += losses;
-      award(winner, indexes, victims * 300);
-      award(loser, indexes, losses * 300);
-      let reached = reward;
-      let towersTaken = 0;
-      if (reward === 'dragon') {
-        dragons[winner] += 1;
-        buffs[winner] += 0.03;
-        if (dragons[winner] === 4) { buffs[winner] += 0.05; reached = 'soul'; }
-        towersTaken = margin >= 0.3 ? 1 : 0;
-      }
-      if (reward === 'grubs') { award(winner, [0, 1, 2], 300); towersTaken = margin >= 0.2 ? 1 : 0; }
-      if (reward === 'herald') { award(winner, [0, 1, 2], 600); towersTaken = 1 + (margin >= 0.25 ? 1 : 0); }
-      if (reward === 'baron') { baronUntil[winner] = minute + 3; award(winner, sideIndexes, 1500); towersTaken = 1 + pushPower(margin); }
-      if (reward === 'elder') { buffs[winner] += 0.04; towersTaken = 2 + pushPower(margin); }
-      if (reward === 'siege') towersTaken = pushPower(margin) + (minute <= baronUntil[winner] ? 1 : 0);
-      if (reward === 'teamfight') towersTaken = pushPower(margin) + (decisive ? 4 : 0);
-      if (reward === 'siege' && winner !== siegeAttacker) reached = 'defend';
-      if (reached === 'defend') towersTaken = 0;
-      const pushMargin = margin + (minute <= baronUntil[winner] ? 0.1 : 0) + (reward === 'elder' ? 0.2 : 0) + (decisive ? 1 : 0);
-      const taken = takeTowers(winner, minute, towersTaken, pushMargin);
-      objectives[winner].push(reward);
-      const held = !taken && ['siege', 'teamfight', 'baron', 'elder'].includes(reached) ? ` ${label[loser]} vẫn giữ được trụ nhờ lợi thế phòng thủ.` : '';
-      if (reached === 'siege' && !taken) reached = 'siegeHeld';
-      outcome = `${label[winner]} thắng giao tranh ${victims}–${losses} và ${rewardText[reached]}.${towerText(winner, taken)}${held}`;
-    }
-    push({
-      kind: 'fight',
-      title,
-      matchup: `${blueStates.map((state) => state.name).join(', ')} vs ${redStates.map((state) => state.name).join(', ')}`,
-      winner,
-      score: Math.round(score * 100) / 100,
-      outcome,
-      reasons: winner ? topReasons(groups, score, 4) : [],
-      groups: groupTable(groups),
-    }, minute);
-    return score;
-  };
-
-  const finish = (side, minute) => {
-    if (result) return;
-    const end = minute + 1 + (1 - dominance(lastScore)) * 1.5;
-    result = { winner: side, duration: formatTime(end) };
-    push({ kind: 'end', title: 'Phá nhà chính', matchup: '', winner: side, score: side === 'blue' ? 1 : -1, outcome: `${label[side]} phá hủy nhà chính và thắng game!`, reasons: [], groups: [] }, end);
-  };
-  const checkEnd = (minute) => {
-    for (const side of sides) if (towers[side] >= 11) finish(side, minute);
-    return Boolean(result);
-  };
-
-  // ---- Timeline ----
-  let siegeAttacker = null;
-  let lastScore = 0;
-  let baronCount = 0;
-  const dominance = (score) => clamp(Math.abs(score) / 0.4, 0, 1);
-  overview();
-  jungleStart(1.5);
-  laneEvents(3, 'Đi đường cấp 3', false);
-  gank('blue', 4);
-  gank('red', 4.5);
-  teamFight({ minute: 5.5, title: 'Tranh Rồng đầu tiên', context: 'objective', reward: 'dragon', indexes: [1, 2, 3, 4] });
-  laneEvents(7, 'Đi đường cấp 6 (có chiêu cuối)', true);
-  teamFight({ minute: 8.5, title: 'Tranh Ấu Trùng Hư Không', context: 'objective', reward: 'grubs', indexes: [0, 1, 2] });
-  gank('blue', 9.5);
-  gank('red', 10.5);
-  teamFight({ minute: 11.5, title: 'Tranh Rồng thứ hai', context: 'objective', reward: 'dragon', indexes: [1, 2, 3, 4] });
-  towerPush(13);
-  teamFight({ minute: 15, title: 'Tranh Sứ Giả Khe Nứt', context: 'objective', reward: 'herald', indexes: [0, 1, 2] });
-  lastScore = teamFight({ minute: 17, title: 'Giao tranh tổng ở Rồng thứ ba', context: 'teamfight', reward: 'dragon' });
-  pickOff(18.5);
-
-  const leader = (at) => {
-    const lead = teamGold('blue', at) - teamGold('red', at) + (towers.blue - towers.red) * 800;
-    return lead >= 0 ? 'blue' : 'red';
-  };
-  // Late game: Baron, sieges, dragons and pick-offs until a nexus falls. A dominant team moves
-  // from one objective to the next quickly; an even game breathes between fights.
-  let minute = 20.5 + (1 - dominance(lastScore)) * 1.5;
-  let lastBaron = -10;
-  let step = 0;
-  while (!result) {
-    if (minute >= 42) {
-      lastScore = teamFight({ minute, title: 'Giao tranh quyết định', context: 'teamfight', reward: 'teamfight', decisive: true });
-      if (checkEnd(minute)) break;
-      minute += 2;
-      continue;
-    }
-    const kind = ['baron', 'siege', 'dragon', 'pick', 'teamfight'][step % 5];
-    if (kind === 'baron' && minute - lastBaron >= 6) {
-      lastBaron = minute;
-      baronCount += 1;
-      lastScore = teamFight({ minute, title: baronCount === 1 ? 'Giao tranh tổng ở Baron' : `Giao tranh tổng ở Baron (lần ${baronCount})`, context: 'objective', reward: 'baron' });
-    } else if (kind === 'siege' || kind === 'baron') {
-      siegeAttacker = leader(minute);
-      lastScore = teamFight({ minute, title: `${label[siegeAttacker]} công trụ`, context: 'siege', reward: 'siege' });
-    } else if (kind === 'dragon') {
-      const elderReady = dragons.blue >= 4 || dragons.red >= 4;
-      lastScore = teamFight(elderReady
-        ? { minute, title: 'Giao tranh tổng ở Rồng Ngàn Tuổi', context: 'teamfight', reward: 'elder' }
-        : { minute, title: `Giao tranh tổng ở Rồng thứ ${dragons.blue + dragons.red + 1}`, context: 'teamfight', reward: 'dragon' });
-    } else if (kind === 'pick') {
-      pickOff(minute);
-    } else {
-      siegeAttacker = leader(minute);
-      lastScore = teamFight({ minute, title: 'Giao tranh tổng giữa bản đồ', context: 'teamfight', reward: 'teamfight' });
-    }
-    if (checkEnd(minute)) break;
-    minute += 1.5 + (1 - dominance(lastScore)) * 2;
-    step += 1;
-  }
-  return {
-    winner: result.winner,
-    duration: result.duration,
-    minutes: Math.round((events.at(-1).minute) * 100) / 100,
-    kills: { ...kills },
-    dragons: { ...dragons },
-    events,
-  };
-}
-
-function curveText(curve, blueName, redName) {
+export function curveText(curve, blueName, redName) {
   const segments = [];
   for (const point of curve) {
     const owner = point.score > 0.08 ? blueName : point.score < -0.08 ? redName : null;
@@ -1560,3 +1129,5 @@ export function laneCurve(data, blueUnit, redUnit) {
     return { level, score: Math.round(fight.score * 100) / 100 };
   });
 }
+
+export { simulateGame, simulateAram } from './simulation.js';

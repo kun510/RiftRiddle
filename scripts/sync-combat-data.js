@@ -21,9 +21,15 @@ const overrides = JSON.parse(await readFile(overridesUrl, 'utf8'));
 const kits = JSON.parse(await readFile(new URL('../data/champion-kits.json', import.meta.url), 'utf8'));
 const version = catalogue.version;
 const ddBase = `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(version)}/data/en_US`;
-const [meraki, ddItems] = await Promise.all([
+const ddBaseVi = `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(version)}/data/vi_VN`;
+const wardSkinsUrl = 'https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/vi_vn/v1/ward-skins.json';
+const cosmeticsUrl = new URL('../data/cosmetics.json', import.meta.url);
+const [meraki, ddItems, ddItemsVi, ddRunesVi, wardSkins] = await Promise.all([
   fetchJson(merakiChampionsUrl),
   fetchJson(`${ddBase}/item.json`),
+  fetchJson(`${ddBaseVi}/item.json`),
+  fetchJson(`${ddBaseVi}/runesReforged.json`),
+  fetchJson(wardSkinsUrl),
 ]);
 
 const subclassNames = new Set([
@@ -505,6 +511,16 @@ const itemEffectPatterns = {
   apAmp: /increases? (?:your )?(?:total )?Ability Power by/i,
 };
 
+// Shop groups like the in-game store: boots, support, magic, physical, defence.
+function itemCategory(item, stats, boots) {
+  const tags = item.tags ?? [];
+  if (boots) return 'boots';
+  if (stats.healShieldPower || (tags.includes('Aura') && !stats.ad && !stats.ap && !stats.armor && !stats.mr)) return 'support';
+  if (stats.ap) return 'ap';
+  if (stats.ad || stats.crit || stats.attackSpeed || stats.lethality) return 'ad';
+  return 'tank';
+}
+
 function parseItem(id, item) {
   const statsBlock = item.description.match(/<stats>(.*?)<\/stats>/)?.[1] ?? '';
   const stats = {};
@@ -533,12 +549,18 @@ function parseItem(id, item) {
   const effects = Object.entries(itemEffectPatterns)
     .filter(([, pattern]) => pattern.test(effectText))
     .map(([name]) => name);
-  const passiveNames = [...item.description.matchAll(/<(?:passive|active)>([^<]+)<\/(?:passive|active)>/g)].map((match) => match[1]);
+  const vi = ddItemsVi.data[id] ?? item;
+  const passiveNames = [...vi.description.matchAll(/<(?:passive|active)>([^<]+)<\/(?:passive|active)>/g)].map((match) => match[1]);
+  const boots = (item.tags ?? []).includes('Boots');
   return {
     id,
-    name: item.name,
+    name: vi.name.trim(),
+    nameEn: item.name,
+    tier: boots ? 'boots' : 'legendary',
+    category: itemCategory(item, stats, boots),
+    plain: String(vi.plaintext ?? '').trim(),
     cost: item.gold.total,
-    boots: (item.tags ?? []).includes('Boots'),
+    boots,
     stats,
     effects,
     passives: passiveNames,
@@ -570,3 +592,25 @@ await writeFile(outputUrl, `${JSON.stringify({ version, champions, items })}\n`,
 console.log(`Saved combat data for ${Object.keys(champions).length} champions and ${items.length} items to ${fileURLToPath(outputUrl)}.`);
 if (estimated.length) console.log(`Estimated kits (not in Meraki yet): ${estimated.join(', ')}`);
 if (missingKits.length) console.log(`Chưa có trong data/champion-kits.json (đang dùng dữ liệu tự động, hãy bổ sung): ${missingKits.join(', ')}`);
+
+// Cosmetics: skins (per champion), ward skins and rune trees, all with Vietnamese names.
+const skins = {};
+for (const champion of catalogue.champions) {
+  const payload = await fetchJson(`${ddBaseVi}/champion/${encodeURIComponent(champion.id)}.json`);
+  skins[champion.id] = payload.data[champion.id].skins
+    .filter((skin) => !skin.parentSkin)
+    .map((skin) => ({ num: skin.num, name: skin.num === 0 ? 'Mặc định' : skin.name.trim() }));
+}
+const wards = wardSkins
+  .filter((ward) => ward.name?.trim() && !/^\s*$/.test(ward.name))
+  .map((ward) => ({ id: ward.id, name: ward.name.trim() }))
+  .sort((first, second) => first.id - second.id);
+const runes = ddRunesVi.map((tree) => ({
+  id: tree.id,
+  key: tree.key,
+  name: tree.name,
+  keystones: tree.slots[0].runes.map((rune) => ({ id: rune.id, key: rune.key, name: rune.name })),
+  slots: tree.slots.slice(1).map((slot) => slot.runes.map((rune) => ({ id: rune.id, key: rune.key, name: rune.name }))),
+}));
+await writeFile(cosmeticsUrl, `${JSON.stringify({ version, skins, wards, runes })}\n`, 'utf8');
+console.log(`Saved ${Object.values(skins).flat().length} skins, ${wards.length} ward skins and ${runes.length} rune trees to ${fileURLToPath(cosmeticsUrl)}.`);
