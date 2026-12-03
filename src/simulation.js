@@ -1,17 +1,42 @@
 // Match timelines for the team-battle modes: Summoner's Rift (simulateGame) and ARAM (simulateAram).
 // Who wins every lane, fight and objective comes from the champions' kits, levels, items and runes
-// (src/battle.js). A seed made from the two drafts only picks the flavour: which side-events happen,
-// their exact minute, who lands the last hit, which joke the caster makes. The same drafts and
-// builds therefore always replay the same game, while different drafts tell different stories.
+// (src/battle.js), plus a dose of luck: execution in each fight, a dodged skill shot, a missed
+// minion. The stronger draft wins more often, not always, and a team that falls behind can turn the
+// game around. A seed made from the drafts and the game number drives that luck and the flavour
+// (side-events, timings, last hits, jokes), so a replay of the same game tells the same story.
 import { LANES, LANE_LABELS } from './draft.js';
 import {
   GROUPS, ARCHETYPE_LABELS, CC_LABELS, LANE_INCOME,
   championState, combatProfile, curveText, frontline, groupTable, itemsOwned, laneCurve, laneGroups,
-  levelAtMinute, maxRange, phaseOf, scalingLabel, strategyGroup, teamGroups, topReasons, weighted,
+  LEVEL_BY_MINUTE, maxRange, phaseOf, scalingLabel, strategyGroup, teamGroups, topReasons, weighted,
   clamp, ratioScore, formatTime,
 } from './battle.js';
 
 const round = (value) => Math.round(value);
+
+// Experience: total XP needed for each level (index = level), as in the real game.
+const XP_TOTAL = [0, 0, 280, 660, 1140, 1720, 2400, 3180, 4060, 5040, 6120, 7300, 8580, 9960, 11440, 13020, 14700, 16480, 18360];
+const xpForLevel = (level) => {
+  const low = clamp(Math.floor(level), 1, 18);
+  return low >= 18 ? XP_TOTAL[18] : XP_TOTAL[low] + (XP_TOTAL[low + 1] - XP_TOTAL[low]) * (level - low);
+};
+const levelForXp = (xp) => {
+  let level = 1;
+  while (level < 18 && XP_TOTAL[level + 1] <= xp) level += 1;
+  return level;
+};
+// Fractional level of a solo laner who never dies and never leaves lane.
+const riftLevelCurve = (minute) => {
+  for (let index = LEVEL_BY_MINUTE.length - 1; index >= 0; index -= 1) {
+    const [at, level] = LEVEL_BY_MINUTE[index];
+    if (minute < at) continue;
+    const next = LEVEL_BY_MINUTE[index + 1];
+    return next ? level + (minute - at) / (next[0] - at) : 18;
+  }
+  return 1;
+};
+// Shared lanes split the minion XP; the jungle earns a little less than a solo lane.
+const XP_SHARE = { top: 1, mid: 1, jungle: 0.95, bottom: 0.9, support: 0.84 };
 const SIDES = ['blue', 'red'];
 const other = (side) => (side === 'blue' ? 'red' : 'blue');
 
@@ -49,6 +74,8 @@ function createRng(seed) {
     pick: (list) => list[Math.floor(next() * list.length)],
     chance: (probability) => next() < probability,
     between: (low, high) => low + next() * (high - low),
+    // Bell curve around 0 (Box–Muller): small surprises often, big ones rarely.
+    normal: () => Math.sqrt(-2 * Math.log(1 - next())) * Math.cos(2 * Math.PI * next()),
     shuffle: (list) => {
       const copy = [...list];
       for (let index = copy.length - 1; index > 0; index -= 1) {
@@ -91,12 +118,14 @@ function createMatch(data, setup, mode) {
         skin: skin && skin.num ? skin.name : null,
         name: data.champions[championId].name,
         bonusGold: 0,
-        bonusLevel: 0,
+        xpBonus: 0,
         kills: 0,
         deaths: 0,
         assists: 0,
         streak: 0,
         csBonus: 0,
+        // How cleanly this player last-hits today: nobody farms a perfect game.
+        farm: rng.between(0.8, 1.02),
       };
     });
   }
@@ -122,17 +151,33 @@ function createMatch(data, setup, mode) {
     wards: { blue: 0, red: 0 },
     wardsCleared: { blue: 0, red: 0 },
     buffs: { blue: 1, red: 1 },
+    // Form on the day: a slight edge that changes from game to game.
+    form: { blue: rng.normal() * 0.025, red: rng.normal() * 0.025 },
+    shownReasons: new Map(),
     firstBlood: null,
     result: null,
     noteStep: aram ? 0.25 : 1 / 3,
   };
   const startGold = aram ? 1400 : 500;
   const income = (unit) => (aram ? 520 : LANE_INCOME[unit.lane]);
-  match.levelAt = (unit, minute) => {
-    if (aram) return clamp(3 + Math.floor(minute / 1.25) + unit.bonusLevel, 1, 18);
-    return clamp(levelAtMinute(minute) - (unit.lane === 'support' ? 1 : 0) + unit.bonusLevel, 1, 18);
+  // Levels come from experience: time in lane, minus time spent dead or zoned, plus kills,
+  // assists and objectives. Fed champions out-level their opponents, feeding ones fall behind.
+  match.baseXp = (unit, minute) => (aram
+    ? xpForLevel(Math.min(18, 3 + minute / 1.25))
+    : xpForLevel(riftLevelCurve(minute)) * XP_SHARE[unit.lane]);
+  match.xpRate = (unit, minute) => match.baseXp(unit, minute + 0.5) - match.baseXp(unit, Math.max(0, minute - 0.5));
+  match.levelAt = (unit, minute) => levelForXp(Math.max(0, match.baseXp(unit, minute) + unit.xpBonus));
+  match.gainXp = (side, indexes, amount) => {
+    for (const index of indexes) units[side][index].xpBonus += amount;
   };
-  match.unitGold = (side, index, minute) => startGold + income(units[side][index]) * minute + units[side][index].bonusGold;
+  const csRate = (unit) => (aram ? 5.6 : { top: 7.6, jungle: 6, mid: 8, bottom: 8.6, support: 1.3 }[unit.lane]) * unit.farm;
+  match.csRate = csRate;
+  // Lane income assumes perfect farming; missed and lost minions (csBonus < 0) cost ~20 gold each.
+  match.unitGold = (side, index, minute) => {
+    const unit = units[side][index];
+    const farmLoss = (1 - unit.farm) * minute * (aram ? 5.6 : 6) * 20;
+    return Math.max(startGold, startGold + income(unit) * minute + unit.bonusGold + unit.csBonus * 20 - farmLoss);
+  };
   match.teamGold = (side, minute) => units[side].reduce((sum, _, index) => sum + match.unitGold(side, index, minute), 0);
   match.states = (side, minute, indexes = [0, 1, 2, 3, 4]) => indexes.map((index) => {
     const unit = units[side][index];
@@ -149,8 +194,9 @@ function createMatch(data, setup, mode) {
   match.tagged = (side, index) => `${match.name(side, index)} (${label[side]})`;
   match.cs = (side, index, minute) => {
     const unit = units[side][index];
-    const rate = aram ? 9 : { top: 7.4, jungle: 5.8, mid: 7.8, bottom: 8.4, support: 1.2 }[unit.lane];
-    return Math.max(0, round(minute * rate + unit.csBonus + unit.bonusGold / 60));
+    // Minions arrive from 1:05; the jungle opens at 1:30.
+    const start = aram ? 0.4 : unit.lane === 'jungle' ? 1.5 : 1.1;
+    return Math.max(0, round(Math.max(0, minute - start) * csRate(unit) + unit.csBonus));
   };
   match.hud = (minute) => ({
     time: formatTime(minute),
@@ -166,6 +212,10 @@ function createMatch(data, setup, mode) {
     baron: SIDES.filter((side) => minute < match.baronUntil[side]).map((side) => ({ side, remaining: formatTime(match.baronUntil[side] - minute) }))[0] ?? null,
     elder: SIDES.filter((side) => minute < match.elderUntil[side]).map((side) => ({ side, remaining: formatTime(match.elderUntil[side] - minute) }))[0] ?? null,
     wards: { ...match.wards },
+    // Objective clocks as on a broadcast: "up" when alive, otherwise time until it spawns.
+    objectives: Object.fromEntries(Object.entries(match.timers ?? {})
+      .filter(([key, at]) => Number.isFinite(at) && (key !== 'grubs' || minute < 13.75) && (key !== 'herald' || minute < 19.75))
+      .map(([key, at]) => [key, at <= minute ? 'up' : formatTime(at - minute)])),
     players: Object.fromEntries(SIDES.map((side) => [side, units[side].map((unit, index) => ({
       championId: unit.championId,
       name: unit.name,
@@ -185,7 +235,7 @@ function createMatch(data, setup, mode) {
   const snapshot = () => ({
     kills: { ...match.kills },
     towers: { ...match.towers },
-    units: SIDES.flatMap((side) => units[side].map((unit) => [unit.bonusGold, unit.bonusLevel, unit.kills, unit.deaths, unit.assists])),
+    units: SIDES.flatMap((side) => units[side].map((unit) => [unit.bonusGold, unit.xpBonus, unit.kills, unit.deaths, unit.assists])),
     dragons: { blue: [...match.dragons.blue], red: [...match.dragons.red] },
   });
   const restore = (saved) => {
@@ -194,7 +244,7 @@ function createMatch(data, setup, mode) {
     match.dragons.blue = saved.dragons.blue;
     match.dragons.red = saved.dragons.red;
     SIDES.flatMap((side) => units[side]).forEach((unit, index) => {
-      [unit.bonusGold, unit.bonusLevel, unit.kills, unit.deaths, unit.assists] = saved.units[index];
+      [unit.bonusGold, unit.xpBonus, unit.kills, unit.deaths, unit.assists] = saved.units[index];
     });
   };
   let lastSnapshot = snapshot();
@@ -229,6 +279,8 @@ function createMatch(data, setup, mode) {
       hud: match.hud(minute),
     });
   };
+  // Which side a value favours; an exact tie is a coin flip, never a free win for blue.
+  match.sideOf = (value) => (value > 0 ? 'blue' : value < 0 ? 'red' : rng.pick(SIDES));
   match.winnerOf = (score) => (score > 0.02 ? 'blue' : score < -0.02 ? 'red' : null);
   return match;
 }
@@ -241,6 +293,14 @@ const KS_LINES = [
   '{helper} dồn gần hết máu, {killer} đến đúng lúc lấy mạng. Cướp mạng kinh điển!',
   'Bình luận viên: "Mạng này đáng lẽ của {helper}, nhưng {killer} không biết nhường là gì."',
   '{killer} lấy mạng, {helper} gõ "?" vào khung chat.',
+];
+const KILL_LINES = [
+  '{killer} hạ gục {victim}{help}.',
+  '{killer} tiễn {victim} về bệ đá{help}.',
+  '{victim} gục ngã trước {killer}{help}.',
+  '{killer} kết liễu {victim}{help}.',
+  '{victim} cố Tốc Biến nhưng {killer} vẫn đuổi kịp{help}.',
+  '{killer} xử lý gọn {victim}{help}.',
 ];
 const SHUTDOWN_LINES = [
   '{killer} chấm dứt chuỗi hạ gục của {victim}, ăn trọn tiền thưởng!',
@@ -264,22 +324,35 @@ function killScene(match, { winner, winIdx, loseIdx, count, minute }) {
       threat: combatProfile(winStates[position], victim.state).burst,
     }));
     const best = hunters.reduce((top, hunter) => (hunter.threat > top.threat ? hunter : top), hunters[0]);
-    const roll = hunters.map((hunter) => ({ ...hunter, roll: hunter.threat * match.rng.between(0.6, 1.4) }));
+    const roll = hunters.map((hunter) => ({ ...hunter, roll: hunter.threat * match.rng.between(0.35, 1.65) }));
     const killer = roll.reduce((top, hunter) => (hunter.roll > top.roll ? hunter : top), roll[0]);
     const killerUnit = match.units[winner][killer.index];
     const victimUnit = match.units[loser][victim.index];
     const bounty = victimUnit.streak >= 3 ? Math.min(1000, 150 * (victimUnit.streak - 1)) : 0;
+    // Kill XP grows with the victim's level, with a catch-up bonus for killing a higher level.
+    const victimLevel = match.levelAt(victimUnit, minute);
+    const killXp = (40 + 15 * victimLevel) * (1 + 0.15 * Math.max(0, victimLevel - match.levelAt(killerUnit, minute)));
+    const deathMinutes = (0.15 + minute * 0.025) * (match.aram ? 0.6 : 1);
+    killerUnit.xpBonus += killXp;
+    victimUnit.xpBonus -= match.xpRate(victimUnit, minute) * deathMinutes * 0.6;
     killerUnit.kills += 1;
     killerUnit.streak += 1;
     victimUnit.deaths += 1;
     victimUnit.streak = 0;
+    // Waves crash while the victim waits to respawn.
+    victimUnit.csBonus -= round(match.csRate(victimUnit) * deathMinutes);
     match.kills[winner] += 1;
     const helpers = winIdx.filter((index) => index !== killer.index);
-    for (const index of helpers) match.units[winner][index].assists += 1;
+    for (const index of helpers) {
+      match.units[winner][index].assists += 1;
+      match.units[winner][index].xpBonus += (killXp * 0.6) / helpers.length;
+    }
     match.award(winner, [killer.index], 300 + bounty + (match.firstBlood ? 0 : 100));
     if (helpers.length) match.award(winner, helpers, 150);
-    const helperText = helpers.length ? ` (hỗ trợ: ${helpers.map((index) => match.name(winner, index)).join(', ')})` : '';
-    lines.push(`${match.name(winner, killer.index, true)} hạ gục ${match.name(loser, victim.index)}${helperText}.`);
+    const helperText = !helpers.length ? '' : helpers.length >= 3
+      ? match.rng.pick(['', '', ' giữa vòng vây', ' sau khi cả đội dồn chiêu'])
+      : ` (hỗ trợ: ${helpers.map((index) => match.name(winner, index)).join(', ')})`;
+    lines.push(fill(match.rng.pick(KILL_LINES), { killer: match.name(winner, killer.index, true), victim: match.name(loser, victim.index), help: helperText }));
     if (!match.firstBlood) {
       match.firstBlood = { side: winner, killer: killer.index };
       lines.push(`CHIẾN CÔNG ĐẦU TIÊN cho ${match.tagged(winner, killer.index)}!`);
@@ -437,7 +510,10 @@ function flavorLine(match, minute) {
     });
     if (minute < 14) options.push(() => `${match.name(side, 1)} dọn ${rng.pick(CAMPS)}, lộ trình rừng đang ${rng.pick(['rất mượt', 'hơi chậm', 'đúng sách giáo khoa'])}.`);
     options.push(() => fill(rng.pick(RIFT_JOKES), { name, lane: LANE_LABELS[unit.lane === 'support' ? 'bottom' : unit.lane] }));
-    if (unit.lane !== 'support' && unit.lane !== 'jungle') options.push(() => `${name} có ${match.cs(side, index, minute)} lính, ${rng.pick(['farm rất đều tay', 'hơi hụt lính', 'đang bỏ xa đối thủ về lính'])}.`);
+    if (unit.lane !== 'support' && minute > 2.5) {
+      options.push(() => farmLine(match, side, index, minute, name));
+      options.push(() => farmLine(match, side, index, minute, name));
+    }
   } else {
     options.push(() => fill(rng.pick(ARAM_JOKES), { name, team: match.label[side] }));
     options.push(() => `${name} cấu rỉa từ ${rng.pick(spots)}.`);
@@ -451,6 +527,42 @@ function flavorLine(match, minute) {
     : 'Chưa có mạng hạ gục nào, hai đội chơi chắc chắn.'));
   options.push(() => `${name} (${scalingLabel(match.data, unit.championId).toLowerCase()}) ${rng.pick(['đang chờ thời điểm của mình', 'cần thêm trang bị', 'đã sẵn sàng giao tranh'])}.`);
   return rng.pick(options)();
+}
+
+const MISSED_CS = [
+  '{name} hụt {n} lính đại bác dưới trụ, khán giả ôm đầu.',
+  '{name} bị cấu máu, phải đứng xa và để mất {n} lính.',
+  '{name} về nhà sai thời điểm, cả đợt lính ({n} con) bị trụ ăn mất.',
+  '{name} mải nhìn bản đồ, hụt {n} lính cuối.',
+  '{name} bị gank hụt nhưng vẫn mất {n} lính vì phải lùi về.',
+  '{name} đánh nhầm lính, last hit hụt {n} con liên tiếp.',
+];
+const FARM_GOOD = [
+  '{name} last hit đều tay: {cs} lính ({rate}/phút).',
+  '{name} lặng lẽ farm, đã {cs} lính ({rate}/phút). Ai đó nên để ý!',
+  '{name} dọn sạch đợt lính rồi đi lấy thêm bãi quái, {cs} lính.',
+];
+const FARM_BAD = [
+  '{name} mới có {cs} lính ({rate}/phút), đang thiếu tiền mua đồ.',
+  '{name} chỉ {cs} lính, bình luận viên: "Lính đi đâu hết rồi?"',
+  '{name} đang hụt lính nặng: {cs} lính ({rate}/phút).',
+];
+// Farming lines based on the real numbers; sometimes the player also misses a few minions now.
+function farmLine(match, side, index, minute, name) {
+  const { rng } = match;
+  const unit = match.units[side][index];
+  if (rng.chance(0.4) && unit.lane !== 'jungle') {
+    const missed = 1 + Math.floor(rng.next() * (match.aram ? 3 : 5));
+    unit.csBonus -= missed;
+    return fill(rng.pick(MISSED_CS), { name, n: missed });
+  }
+  const cs = match.cs(side, index, minute);
+  const rate = (cs / Math.max(1, minute - 1.1)).toFixed(1);
+  const expected = match.aram ? 5 : { top: 7, jungle: 5.5, mid: 7.3, bottom: 7.8, support: 1.2 }[unit.lane];
+  if (unit.lane === 'jungle') return `${name} đã dọn ${cs} quái/lính, ${Number(rate) >= expected ? 'lộ trình rừng rất hiệu quả' : 'rừng đang bị đối phương cướp khá nhiều'}.`;
+  if (Number(rate) >= expected) return fill(rng.pick(FARM_GOOD), { name, cs, rate });
+  if (Number(rate) < expected * 0.85) return fill(rng.pick(FARM_BAD), { name, cs, rate });
+  return `${name}: ${cs} lính (${rate}/phút), ${rng.pick(['farm ổn định', 'không nổi bật nhưng không tệ', 'vừa đủ để theo kịp đồ'])}.`;
 }
 
 function standout(match) {
@@ -488,7 +600,8 @@ function laneScore(match, indexes, minute, context = 'lane') {
   }
   return {
     groups,
-    score: weighted(groups),
+    // Small duels swing on a single skill shot.
+    score: weighted(groups) + match.rng.normal() * 0.05,
     blueNames: blueStates.map((state) => state.name).join(' + '),
     redNames: redStates.map((state) => state.name).join(' + '),
   };
@@ -531,6 +644,160 @@ function towerText(match, side, taken) {
 
 const pushPower = (margin) => (margin >= 0.36 ? 3 : margin >= 0.24 ? 2 : margin >= 0.1 ? 1 : 0);
 
+const OBJECTIVES = new Set(['dragon', 'grubs', 'herald', 'baron', 'elder']);
+
+function nextDragon(match) {
+  return DRAGONS[match.dragonOrder[match.dragons.blue.length + match.dragons.red.length]];
+}
+
+// Gives an objective to a side: buffs, gold, XP, respawn timers. Returns how to call it.
+function grantObjective(match, side, reward, minute) {
+  const { label } = match;
+  const lines = [];
+  // Objective bounty: the team that is behind gets extra gold for taking an objective.
+  const behind = (match.teamGold(other(side), minute) - match.teamGold(side, minute)) / 1000;
+  if (!match.aram && behind >= 3 && ['dragon', 'baron', 'herald', 'grubs'].includes(reward)) {
+    const bounty = Math.min(1500, Math.round(behind * 120 / 50) * 50);
+    match.award(side, [0, 1, 2, 3, 4], bounty);
+    lines.push(`Tiền thưởng mục tiêu: ${label[side]} đang bị dẫn ${behind.toFixed(1)}k nên nhận thêm ${bounty} vàng.`);
+  }
+  const all = [0, 1, 2, 3, 4];
+  const timers = match.timers ?? {};
+  const reset = (key, at) => {
+    timers[key] = at;
+    if (match.setupDelay) delete match.setupDelay[key];
+  };
+  if (reward === 'dragon') {
+    const drake = nextDragon(match);
+    const element = match.dragonOrder[match.dragons.blue.length + match.dragons.red.length];
+    match.dragons[side].push(element);
+    match.buffs[side] += 0.02;
+    match.gainXp(side, all, 120 + minute * 4);
+    reset('dragon', minute + 5);
+    if (match.dragons[side].length === 4) {
+      match.soul = { side, element: match.riftElement };
+      match.buffs[side] += 0.04;
+      reset('dragon', Infinity);
+      reset('elder', minute + 6);
+      lines.push(`${label[side]} nhận ${DRAGONS[match.riftElement].soul}! Rồng Ngàn Tuổi sẽ xuất hiện sau 6 phút.`);
+    } else if (match.dragons[side].length === 3) {
+      lines.push(`${label[side]} đã có 3 rồng, chỉ còn một con nữa là có Linh Hồn Rồng!`);
+    }
+    return { name: `${drake.name} (${drake.effect})`, short: drake.name, lines };
+  }
+  if (reward === 'grubs') {
+    match.grubs[side] += 3;
+    match.award(side, [0, 1, 2], 300);
+    match.gainXp(side, [0, 1, 2], 90);
+    reset('grubs', Infinity);
+    return { name: 'cả 3 Ấu Trùng Hư Không (công trụ nhanh hơn)', short: 'Ấu Trùng', lines };
+  }
+  if (reward === 'herald') {
+    match.heralds[side] += 1;
+    match.award(side, [0, 1, 2], 400);
+    match.gainXp(side, [0, 1, 2], 200);
+    reset('herald', Infinity);
+    return { name: 'Sứ Giả Khe Nứt', short: 'Sứ Giả', lines };
+  }
+  if (reward === 'baron') {
+    match.barons[side] += 1;
+    match.baronUntil[side] = minute + 3;
+    match.award(side, all, 1500);
+    match.gainXp(side, all, 600);
+    reset('baron', minute + 6);
+    return { name: 'Baron Nashor (bùa 3 phút, lính được cường hoá)', short: 'Baron', lines };
+  }
+  // Elder: the team without Soul can turn the whole game around with it.
+  match.elders[side] += 1;
+  match.elderUntil[side] = minute + 2.5;
+  match.gainXp(side, all, 300);
+  reset('elder', minute + 6);
+  if (match.soul && match.soul.side !== side) lines.push(`RỒNG NGÀN TUỔI vào tay ${label[side]}, đội không có Linh Hồn! Cơ hội lật kèo đã tới!`);
+  return { name: 'Rồng Ngàn Tuổi (kết liễu đối thủ máu thấp)', short: 'Rồng Ngàn Tuổi', lines };
+}
+
+const FIGHT_OUTCOMES = [
+  '{team} thắng giao tranh {score}',
+  '{team} áp đảo, giao tranh kết thúc {score}',
+  'Giao tranh nghiêng hẳn về {team} ({score})',
+  '{team} dọn dẹp chiến trường {score}',
+];
+const UPSET_OUTCOMES = [
+  'LẬT KÈO! {team} thắng giao tranh {score} dù bị đánh giá yếu hơn',
+  'Bất ngờ lớn! {team} hạ {other} {score}',
+  '{other} vào giao tranh với lợi thế nhưng {team} lật ngược {score}',
+];
+const UPSET_REASONS = [
+  '{name} né được chiêu then chốt và phản công đúng lúc',
+  '{name} vào giao tranh từ góc chết, đối phương không kịp xoay xở',
+  'đội đang dẫn dàn trận sai vị trí, bị cắt đôi đội hình',
+  '{name} bắt trúng mục tiêu quan trọng nhất ngay giây đầu tiên',
+  'đội đang dẫn vào giao tranh khi chiêu cuối của tuyến chính còn hồi',
+  'đội đang dẫn quá tham, đuổi theo vào vùng không có tầm nhìn',
+];
+
+// Who started the fight and how: the winner's champion with the most crowd control.
+function fightOpener(match, side, indexes, minute, upset) {
+  const { rng } = match;
+  const states = match.states(side, minute, indexes);
+  const foes = match.states(other(side), minute, indexes);
+  const ranked = states
+    .map((state, position) => {
+      const cc = state.abilities.filter(({ ability }) => Object.keys(ability.cc ?? {}).length);
+      return { state, position, cc, weight: cc.length + state.mobility * 0.5 + rng.next() * 1.5 };
+    })
+    .sort((first, second) => second.weight - first.weight);
+  const lead = ranked[0];
+  const target = rng.pick(foes);
+  const ability = lead.cc.length ? rng.pick(lead.cc).ability : null;
+  const spot = rng.pick(match.aram ? SPOTS_ARAM : SPOTS_RIFT);
+  if (!ability) {
+    return fill(rng.pick(upset ? [
+      'Khi tưởng như sắp thua, {name} lao thẳng vào {target}. Cục diện đảo chiều!',
+    ] : [
+      '{name} lao vào dứt khoát, mở màn giao tranh với {target} ở {spot}.',
+      '{name} đi vòng từ {spot} đánh úp {target}.',
+    ]), { name: lead.state.name, target: target.name, spot });
+  }
+  const skill = ability.name;
+  return fill(rng.pick(upset ? [
+    'Khi tưởng như sắp thua, {name} tung {skill} trúng {target}. Cục diện đảo chiều!',
+    '{name} chờ đúng thời điểm ở {spot} rồi tung {skill}, cả đội ùa vào theo!',
+  ] : [
+    '{name} mở giao tranh bằng {skill} vào {target}.',
+    '{name} tung {skill} từ {spot}, {target} không kịp phản ứng.',
+    'Giao tranh nổ ra ở {spot} khi {name} dùng {skill}.',
+    '{target} bị {name} bắt bằng {skill} và cả đội dồn sát thương.',
+    '{target} đứng lệch vị trí, {name} lập tức trừng phạt bằng {skill}.',
+  ]), { name: lead.state.name, skill, target: target.name, spot });
+}
+
+// A few reasons per fight, rotating through the 13 groups so the same line is not repeated
+// after every fight, plus what is new in this fight (buffs, gold, upsets).
+function fightReasons(match, { groups, score, paper, swing, winner, upset, goldLead, minute }) {
+  const reasons = [];
+  if (upset) {
+    const states = match.states(winner, minute);
+    reasons.push(`Yếu tố bất ngờ: ${fill(match.rng.pick(UPSET_REASONS), { name: match.rng.pick(states).name })}`);
+  } else if (Math.abs(swing) > 0.12) {
+    reasons.push(`Phong độ: ${match.label[winner]} phối hợp ${match.rng.pick(['cực kỳ ăn ý', 'nhanh hơn một nhịp', 'chuẩn từng giây'])} trong pha này`);
+  }
+  const lead = winner === 'blue' ? goldLead : -goldLead;
+  if (minute <= match.baronUntil[winner]) reasons.push(`Bùa Baron: ${match.label[winner]} đang có bùa, mạnh hơn khi giao tranh và đẩy trụ`);
+  else if (minute <= match.elderUntil[winner]) reasons.push(`Rồng Ngàn Tuổi: ${match.label[winner]} kết liễu đối thủ máu thấp`);
+  else if (match.soul?.side === winner && match.rng.chance(0.4)) reasons.push(`${DRAGONS[match.soul.element].soul}: ${match.label[winner]} có lợi thế chỉ số`);
+  else if (Math.abs(lead) >= 3 && match.rng.chance(0.5)) reasons.push(lead > 0 ? `Vàng: ${match.label[winner]} dẫn ${lead.toFixed(1)}k, trang bị vượt trội` : `Phòng thủ: ${match.label[winner]} bị dẫn ${(-lead).toFixed(1)}k nhưng chơi chắc chắn và chờ đối thủ mắc lỗi`);
+  const candidates = topReasons(groups, Math.sign(score) === Math.sign(paper) ? score : paper || score, 13);
+  const pool = candidates.length ? candidates : topReasons(groups, score, 13);
+  const label = (line) => line.split(':')[0];
+  const fresh = [...pool].sort((first, second) => (match.shownReasons.get(label(first)) ?? 0) - (match.shownReasons.get(label(second)) ?? 0));
+  for (const line of fresh.slice(0, Math.max(1, 3 - reasons.length))) {
+    match.shownReasons.set(label(line), (match.shownReasons.get(label(line)) ?? 0) + 1);
+    reasons.push(line);
+  }
+  return reasons;
+}
+
 // A full or partial team fight. Returns the score (positive favours blue).
 function teamFight(match, options) {
   const { minute, title, context, reward, indexes = [0, 1, 2, 3, 4], decisive = false, attacker = null } = options;
@@ -538,15 +805,23 @@ function teamFight(match, options) {
   const blueStates = match.states('blue', minute, indexes);
   const redStates = match.states('red', minute, indexes);
   const homeTurf = (side) => 1 + (match.aram ? 0.09 : 0.07) * Math.max(0, match.towers[other(side)] - (match.aram ? 1 : 3));
-  const fightBuffs = {
-    a: (minute <= match.baronUntil.blue ? 1.08 : 1) * homeTurf('blue'),
-    b: (minute <= match.baronUntil.red ? 1.08 : 1) * homeTurf('red'),
-  };
+  // Baron empowers the team; Elder's execute ends fights on anyone under ~20% health.
+  const fightBuff = (side) => (minute <= match.baronUntil[side] ? 1.08 : 1) * (minute <= match.elderUntil[side] ? 1.18 : 1) * homeTurf(side);
+  const fightBuffs = { a: fightBuff('blue'), b: fightBuff('red') };
   const { groups } = teamGroups(data, blueStates, redStates, phaseOf(minute), context, fightBuffs, { a: label.blue, b: label.red });
   const goldLead = (match.teamGold('blue', minute) - match.teamGold('red', minute)) / 1000;
-  let score = weighted(groups) + clamp(goldLead * 0.006, -0.05, 0.05);
+  // On paper the stronger side is favoured, but a fight is played by people: a good engage, a
+  // dodged skill shot or a bad position swings it. The team behind plays safer around its towers
+  // and waits for the leader to overstep, so it gets a small comeback edge.
+  const paper = weighted(groups);
+  const swing = match.rng.normal() * (match.aram ? 0.12 : 0.11) * (options.swingScale ?? 1);
+  const comeback = clamp(-goldLead * 0.006, -0.06, 0.06);
+  // edge: the position before the fight (priority, vision, who is hitting the objective).
+  let score = paper + swing + comeback + match.form.blue - match.form.red + (options.edge ?? 0);
   let winner = match.winnerOf(score);
-  if (decisive && !winner) winner = score > 0 || (score === 0 && goldLead >= 0) ? 'blue' : 'red';
+  if (decisive && !winner) winner = match.sideOf(score);
+  const favourite = Math.abs(paper) >= 0.04 ? (paper > 0 ? 'blue' : 'red') : null;
+  const upset = Boolean(winner && favourite && winner !== favourite);
   const highlights = [];
   let outcome = rng.pick(['Hai đội đánh giằng co, không ai chiếm được mục tiêu.', 'Hai bên đổi chiêu rồi cùng rút lui, không ai dám vào trước.', 'Giao tranh hoà, cả hai đội về nhà hồi máu.']);
   if (winner) {
@@ -558,57 +833,39 @@ function teamFight(match, options) {
     const losses = match.aram
       ? clamp(Math.round((0.4 - margin) * 6) + 1, 0, victims - 1)
       : clamp(Math.round((0.3 - margin) * 6), 0, victims - 1);
+    if (options.intro) highlights.push(options.intro);
+    highlights.push(fightOpener(match, winner, indexes, minute, upset));
     if (losses) highlights.push(...killScene(match, { winner: loser, winIdx: indexes, loseIdx: indexes, count: losses, minute }).lines);
     highlights.push(...killScene(match, { winner, winIdx: indexes, loseIdx: indexes, count: victims, minute }).lines);
     if (victims === indexes.length && indexes.length === 5) highlights.push(`ACE! ${label[winner]} xoá sổ toàn bộ đối phương.`);
+    // Bounties: the team that is behind earns extra gold for turning a fight around.
+    const deficit = (match.teamGold(loser, minute) - match.teamGold(winner, minute)) / 1000;
+    if (!match.aram && deficit >= 2.5) {
+      const bounty = Math.min(1600, Math.round(deficit * 180 / 50) * 50);
+      match.award(winner, indexes, bounty);
+      highlights.push(`Tiền thưởng mục tiêu kích hoạt: ${label[winner]} đang bị dẫn ${deficit.toFixed(1)}k vàng nên nhận thêm ${bounty} vàng!`);
+    }
     let objectiveSide = winner;
-    // A close fight can still lose the objective to a Smite steal.
-    const objective = ['dragon', 'baron', 'elder', 'herald', 'grubs'].includes(reward);
-    if (objective && !match.aram && margin < 0.07 && rng.chance(0.3)) {
+    // A close fight can still lose the objective to a Smite race.
+    const objective = OBJECTIVES.has(reward);
+    const stealChance = { elder: 0.4, baron: 0.32, dragon: 0.28 }[reward] ?? 0.2;
+    // At Elder the desperate team throws its jungler at the pit even when the fight is lost.
+    const desperate = reward === 'elder' && match.soul?.side === winner && margin < 0.3 && rng.chance(0.18);
+    if (objective && !match.aram && (desperate || (margin < (reward === 'elder' ? 0.1 : 0.07) && rng.chance(stealChance)))) {
       objectiveSide = loser;
       highlights.push(rng.pick([
         `${match.name(loser, 1)} TRỪNG PHẠT CƯỚP MỤC TIÊU! ${label[winner]} thắng giao tranh nhưng mất trắng!`,
         `Không thể tin được! ${match.name(loser, 1)} lao vào hang và cướp mục tiêu ngay trước mũi ${label[winner]}!`,
+        `Cuộc đua Trừng Phạt: ${match.name(loser, 1)} nhanh hơn ${match.name(winner, 1)} đúng một khung hình!`,
       ]));
     }
     let towersTaken = 0;
     let rewardText = '';
-    if (reward === 'dragon') {
-      const element = match.dragonOrder[match.dragons.blue.length + match.dragons.red.length];
-      match.dragons[objectiveSide].push(element);
-      match.buffs[objectiveSide] += 0.03;
-      rewardText = `${objectiveSide === winner ? 'lấy' : 'nhưng bị cướp'} ${DRAGONS[element].name} (${DRAGONS[element].effect})`;
-      if (match.dragons[objectiveSide].length === 4) {
-        match.soul = { side: objectiveSide, element: match.riftElement };
-        match.buffs[objectiveSide] += 0.05;
-        highlights.push(`${label[objectiveSide]} nhận ${DRAGONS[match.riftElement].soul}! Rồng Ngàn Tuổi sẽ xuất hiện sau 6 phút.`);
-      }
-      towersTaken = margin >= 0.3 ? 1 : 0;
-    }
-    if (reward === 'grubs') {
-      match.grubs[objectiveSide] += 3;
-      match.award(objectiveSide, [0, 1, 2], 300);
-      rewardText = objectiveSide === winner ? 'lấy cả 3 Ấu Trùng Hư Không' : 'nhưng Ấu Trùng bị cướp';
-      towersTaken = margin >= 0.2 ? 1 : 0;
-    }
-    if (reward === 'herald') {
-      match.heralds[objectiveSide] += 1;
-      match.award(objectiveSide, [0, 1, 2], 600);
-      rewardText = objectiveSide === winner ? 'lấy Sứ Giả, thả vào đường phá trụ' : 'nhưng Sứ Giả bị cướp';
-      towersTaken = 1 + (margin >= 0.25 ? 1 : 0);
-    }
-    if (reward === 'baron') {
-      match.barons[objectiveSide] += 1;
-      match.baronUntil[objectiveSide] = minute + 3;
-      match.award(objectiveSide, [0, 1, 2, 3, 4], 1500);
-      rewardText = objectiveSide === winner ? 'lấy Baron (bùa 3 phút, lính được cường hoá)' : 'nhưng Baron bị cướp';
-      towersTaken = 1 + pushPower(margin);
-    }
-    if (reward === 'elder') {
-      match.elders[objectiveSide] += 1;
-      match.elderUntil[objectiveSide] = minute + 2.5;
-      rewardText = objectiveSide === winner ? 'lấy Rồng Ngàn Tuổi (kết liễu đối thủ máu thấp)' : 'nhưng Rồng Ngàn Tuổi bị cướp';
-      towersTaken = 2 + pushPower(margin);
+    if (objective) {
+      const granted = grantObjective(match, objectiveSide, reward, minute);
+      highlights.push(...granted.lines);
+      rewardText = objectiveSide === winner ? `lấy ${granted.name}` : `nhưng ${granted.short} bị ${match.name(loser, 1)} cướp`;
+      towersTaken = { dragon: margin >= 0.3 ? 1 : 0, grubs: margin >= 0.2 ? 1 : 0, herald: 1 + (margin >= 0.25 ? 1 : 0), baron: 1 + pushPower(margin), elder: 2 + pushPower(margin) }[reward];
     }
     if (reward === 'siege') {
       towersTaken = pushPower(margin) + (minute <= match.baronUntil[winner] ? 1 : 0) + (match.aram ? 1 : 0);
@@ -624,7 +881,8 @@ function teamFight(match, options) {
     const taken = takeTowers(match, winner, minute, towersTaken, pushMargin);
     const held = !taken && ['siege', 'teamfight', 'baron', 'elder'].includes(reward) && !(attacker && winner !== attacker)
       ? ` ${label[loser]} vẫn giữ được trụ nhờ lợi thế phòng thủ.` : '';
-    outcome = `${label[winner]} thắng giao tranh ${victims}–${losses} và ${rewardText}.${towerText(match, winner, taken)}${held}`;
+    const joiner = rewardText.startsWith('nhưng') ? ', ' : ' và ';
+    outcome = `${fill(rng.pick(upset ? UPSET_OUTCOMES : FIGHT_OUTCOMES), { team: label[winner], other: label[loser], score: `${victims}–${losses}` })}${joiner}${rewardText}.${towerText(match, winner, taken)}${held}`;
   }
   match.push({
     kind: 'fight',
@@ -632,12 +890,13 @@ function teamFight(match, options) {
     preview: options.preview,
     previewSide: options.previewSide,
     previewDrake: options.previewDrake,
-    matchup: `${blueStates.map((state) => state.name).join(', ')} vs ${redStates.map((state) => state.name).join(', ')}`,
+    // Everyone is in a 5v5, so naming all ten champions again adds nothing.
+    matchup: indexes.length === 5 ? '' : `${blueStates.map((state) => state.name).join(', ')} vs ${redStates.map((state) => state.name).join(', ')}`,
     winner,
     score: Math.round(score * 100) / 100,
     outcome,
     highlights,
-    reasons: winner ? topReasons(groups, score, 4) : [],
+    reasons: winner ? fightReasons(match, { groups, score, paper, swing, winner, upset, goldLead, minute }) : [],
     groups: groupTable(groups),
   }, minute);
   return score;
@@ -664,7 +923,7 @@ function pickOff(match, minute, usedPicks) {
   };
   const blue = attempt('blue');
   const red = attempt('red');
-  const diff = (blue?.power ?? -9) - (red?.power ?? -9);
+  const diff = (blue?.power ?? -9) - (red?.power ?? -9) + rng.normal() * 0.2;
   const side = (!blue && !red) || Math.abs(diff) < (match.aram ? 0.06 : 0.15) ? null : diff > 0 ? 'blue' : 'red';
   let outcome = rng.pick(match.aram ? [
     'Quả cầu tuyết bay trượt, cả hai đội cùng cười.',
@@ -735,6 +994,238 @@ function summary(match) {
   };
 }
 
+// ---------- Objectives: who gets what, and how ----------
+
+const OBJECTIVE_VALUE = { elder: 6, baron: 5, dragon: 3, herald: 2, grubs: 2 };
+// Lanes whose priority lets a team move first to the objective (top side or bottom side).
+const OBJECTIVE_LANES = { dragon: [2, 3, 4], elder: [2, 3, 4], grubs: [0, 2], herald: [0, 2], baron: [0, 2] };
+const OBJECTIVE_FIGHTERS = { dragon: [1, 2, 3, 4], grubs: [0, 1, 2], herald: [0, 1, 2] };
+
+function objectiveLabel(match, objective) {
+  if (objective === 'dragon') return nextDragon(match).name;
+  return { grubs: 'Ấu Trùng Hư Không', herald: 'Sứ Giả Khe Nứt', baron: 'Baron Nashor', elder: 'Rồng Ngàn Tuổi' }[objective];
+}
+
+// Priority around an objective (positive: blue). Lanes that won their matchup push first and walk
+// over; the jungler who is ahead controls the river; vision and the overall gold lead count too.
+function objectivePriority(match, objective, minute) {
+  const lane = (index) => {
+    const gold = (match.unitGold('blue', index, minute) - match.unitGold('red', index, minute)) / 1500;
+    const level = (match.levelAt(match.units.blue[index], minute) - match.levelAt(match.units.red[index], minute)) * 0.12;
+    return clamp(gold + level, -0.6, 0.6);
+  };
+  const lanes = OBJECTIVE_LANES[objective];
+  const laneSide = lanes.reduce((sum, index) => sum + lane(index), 0) / lanes.length;
+  const vision = clamp((match.wards.blue - match.wards.red) * 0.01, -0.1, 0.1);
+  const gold = clamp((match.teamGold('blue', minute) - match.teamGold('red', minute)) / 16000, -0.12, 0.12);
+  return laneSide * 0.4 + lane(1) * 0.25 + vision + gold + match.rng.normal() * 0.15;
+}
+
+// Objectives that both teams must fight for, whatever the odds: soul point, Elder, late Baron.
+function mustContest(match, objective, minute) {
+  if (objective === 'elder') return true;
+  if (objective === 'dragon') {
+    const most = Math.max(match.dragons.blue.length, match.dragons.red.length);
+    return most === 3 || (most === 2 && match.rng.chance(0.5));
+  }
+  return objective === 'baron' && minute >= 28;
+}
+
+const SOLO_LINES = {
+  dragon: [
+    '{jungle} của {other} lộ diện ở {far}, {team} lập tức kéo xuống ăn lẻ {name}.',
+    '{team} đẩy lính đường dưới xong, ăn {name} trong khi {other} còn đang về nhà.',
+    '{team} đã dọn sạch mắt quanh hang rồng, ăn {name} mà {other} không hề hay biết.',
+  ],
+  grubs: [
+    '{team} ăn lẻ {name} khi {jungle} của {other} đang ở {far}.',
+    'Đường trên và đường giữa của {team} có ưu tiên, cả hai kéo vào hỗ trợ đi rừng ăn {name}.',
+  ],
+  herald: [
+    '{team} ăn lẻ {name} khi {other} còn bận ở {far}.',
+    '{team} có ưu tiên đường trên, đánh {name} nhanh gọn rồi mang đi phá trụ.',
+  ],
+  baron: [
+    '{team} lén ăn {name} khi {other} không có tầm nhìn sông trên!',
+    '{other} để mất một người ở {far}, {team} lập tức vào hang ăn {name}.',
+    '{team} giả vờ đẩy đường dưới rồi quay về ăn lẻ {name}. Cú lừa hoàn hảo!',
+  ],
+  elder: ['{other} bị dồn về nhà, không thể ra tranh {name}. {team} ăn lẻ!'],
+};
+const FAR_SPOTS = ['đường trên', 'đường dưới', 'rừng phía trên', 'rừng phía dưới', 'nhà'];
+const COMPENSATION = [
+  (match, side, minute) => {
+    const index = rng3(match);
+    match.award(side, [index], 320);
+    return `Đổi lại, ${match.name(side, index)} ăn ${2 + Math.floor(match.rng.next() * 3)} mảnh giáp trụ ở ${LANE_LABELS[match.units[side][index].lane]}.`;
+  },
+  (match, side) => {
+    match.award(side, [1], 200);
+    match.units[side][1].csBonus += 8;
+    return `Đổi lại, ${match.name(side, 1)} vào rừng đối phương lấy ${match.rng.pick(CAMPS)}.`;
+  },
+  (match, side, minute) => {
+    if (minute < 13) return null;
+    const taken = takeTowers(match, side, minute, 1, 0.3);
+    return taken ? `Đổi lại, ${match.label[side]} đổi trụ ở phía bên kia bản đồ.${towerText(match, side, taken)}` : null;
+  },
+  (match, side) => `${match.label[side]} chỉ biết đứng nhìn từ xa.`,
+];
+function rng3(match) {
+  return match.rng.pick([0, 2, 3]);
+}
+
+// One objective taken with nobody contesting (maybe a lone jungler tries to steal it).
+function takeAlone(match, side, objective, minute, { highlights, quiet = false }) {
+  const { rng, label } = match;
+  const enemy = other(side);
+  const name = objectiveLabel(match, objective);
+  const stealChance = { baron: 0.1, elder: 0.12 }[objective] ?? 0.07;
+  const jungle = match.states(enemy, minute, [1])[0];
+  if (rng.chance(stealChance * (jungle.mobility ? 1.3 : 1))) {
+    const granted = grantObjective(match, enemy, objective, minute);
+    highlights.push(rng.pick([
+      `${match.name(enemy, 1)} một mình chui vào từ vùng tối, TRỪNG PHẠT CƯỚP ${name.toUpperCase()}!`,
+      `Không ai ngờ ${match.name(enemy, 1)} đang nấp sau tường, ${name} bị cướp ngay trước mũi ${label[side]}!`,
+    ]), ...granted.lines);
+    if (rng.chance(0.5)) highlights.push(...killScene(match, { winner: side, winIdx: [0, 1, 2, 3, 4], loseIdx: [1], count: 1, minute }).lines);
+    else highlights.push(`${match.name(enemy, 1)} thoát ra an toàn. Pha cướp để đời!`);
+    return { stolen: true, side: enemy, name: granted.short, text: `${label[side]} định ăn ${name} nhưng bị ${match.name(enemy, 1)} cướp!` };
+  }
+  const granted = grantObjective(match, side, objective, minute);
+  highlights.push(...granted.lines);
+  if (objective === 'herald' || objective === 'baron' || objective === 'elder') {
+    const towers = takeTowers(match, side, minute, objective === 'herald' ? 1 : 1 + (objective === 'elder' ? 1 : 0), 0.3);
+    if (towers) highlights.push(`${label[side]} tận dụng ${granted.short} để đẩy đường.${towerText(match, side, towers)}`);
+  }
+  const text = quiet ? `${label[side]} lấy ${granted.name}.` : fill(rng.pick(SOLO_LINES[objective]), {
+    team: label[side], other: label[enemy], name: granted.name, jungle: match.name(enemy, 1), far: rng.pick(FAR_SPOTS),
+  });
+  return { stolen: false, side, name: granted.name, text };
+}
+
+// A window when one or more objectives are up: the teams decide to fight, trade, take it alone or
+// wait. Returns a score for pacing (positive: blue did well).
+function objectiveWindow(match, minute, available) {
+  const { rng, label } = match;
+  const sorted = [...available].sort((first, second) => (OBJECTIVE_VALUE[second] + (mustContest(match, second, minute) ? 2 : 0))
+    - (OBJECTIVE_VALUE[first] + (mustContest(match, first, minute) ? 2 : 0)));
+  const main = sorted[0];
+  const second = sorted[1];
+  const prio = objectivePriority(match, main, minute);
+  const leader = match.sideOf(prio);
+  const sign = (side) => (side === 'blue' ? 1 : -1);
+  const forced = mustContest(match, main, minute);
+
+  // Two objectives up at once: take both, trade them, or fight for the bigger one.
+  if (second && !forced) {
+    const prioTwo = objectivePriority(match, second, minute);
+    const leaderTwo = match.sideOf(prioTwo);
+    const names = [objectiveLabel(match, main), objectiveLabel(match, second)];
+    if (leader === leaderTwo && Math.min(Math.abs(prio), Math.abs(prioTwo)) > 0.3) {
+      const highlights = [];
+      const first = takeAlone(match, leader, main, minute, { highlights, quiet: true });
+      const then = takeAlone(match, leader, second, minute + 0.4, { highlights, quiet: true });
+      match.push({
+        kind: 'objective', preview: main, previewDrake: names[0], title: `Ăn cả ${names[0]} lẫn ${names[1]}`, winner: leader, score: sign(leader) * 0.4,
+        outcome: first.stolen || then.stolen
+          ? `${label[leader]} muốn ăn cả hai mục tiêu. ${first.text} ${then.text}`
+          : `${label[leader]} kiểm soát toàn bộ bản đồ: ${rng.pick(['ăn', 'lấy'])} ${first.name}, rồi xoay sang ${then.name}. ${label[other(leader)]} bị ép, không thể phản ứng.`,
+        highlights,
+        reasons: [`Ưu tiên đường: ${label[leader]} thắng cả hai phía bản đồ (đường, đi rừng, tầm nhìn)`, `Vàng: ${label[leader]} ${match.teamGold(leader, minute) >= match.teamGold(other(leader), minute) ? 'đang dẫn' : 'dù bị dẫn vẫn có ưu tiên đường'}`],
+      }, minute + 0.4);
+      return sign(leader) * 0.4;
+    }
+    if (leader !== leaderTwo ? rng.chance(0.8) : rng.chance(0.45)) {
+      // Each team goes where it is stronger; if one team leads both sides, the other takes what it can.
+      const mainSide = leader;
+      const secondSide = leader !== leaderTwo ? leaderTwo : other(leader);
+      const highlights = [];
+      const first = takeAlone(match, mainSide, main, minute, { highlights, quiet: true });
+      const then = takeAlone(match, secondSide, second, minute, { highlights, quiet: true });
+      match.push({
+        kind: 'objective', preview: main, previewDrake: names[0], title: `Đổi mục tiêu: ${names[0]} ↔ ${names[1]}`, winner: null, score: 0,
+        outcome: `${rng.pick(['Không ai muốn giao tranh!', 'Hai đội chọn đổi mục tiêu thay vì đánh nhau.', 'Một pha đổi mục tiêu kinh điển!'])} ${first.text} Cùng lúc đó ở phía bên kia bản đồ: ${then.text}`,
+        highlights,
+        reasons: [
+          `${label[mainSide]} có ưu tiên ${OBJECTIVE_LANES[main].includes(3) ? 'phía dưới' : 'phía trên'} bản đồ`,
+          `${label[secondSide]} có ưu tiên ${OBJECTIVE_LANES[second].includes(3) ? 'phía dưới' : 'phía trên'} bản đồ`,
+        ],
+      }, minute);
+      return 0;
+    }
+  }
+
+  // One objective (or the bigger one of two): take it alone, wait, or fight.
+  if (!forced && Math.abs(prio) > 0.36) {
+    const highlights = [];
+    const taken = takeAlone(match, leader, main, minute, { highlights });
+    const loser = other(leader);
+    const compensation = !taken.stolen && main !== 'baron' ? rng.pick(COMPENSATION)(match, loser, minute) : null;
+    match.push({
+      kind: 'objective', preview: main, previewDrake: objectiveLabel(match, main), title: taken.stolen ? `Cướp ${objectiveLabel(match, main)}!` : `Ăn lẻ ${objectiveLabel(match, main)}`,
+      winner: taken.stolen ? loser : leader, score: sign(taken.stolen ? loser : leader) * 0.3,
+      outcome: `${taken.text}${compensation ? ` ${compensation}` : ''}`,
+      highlights,
+      reasons: taken.stolen
+        ? [`${match.name(loser, 1)} tính đúng thời điểm Trừng Phạt`, `${label[leader]} chủ quan, không cắm mắt quanh hang`]
+        : [`Ưu tiên: ${label[leader]} thắng các đường gần ${objectiveLabel(match, main)} và kiểm soát tầm nhìn`, `${label[loser]} không đủ lực để ra tranh chấp`],
+    }, minute);
+    return sign(taken.stolen ? loser : leader) * 0.3;
+  }
+  if (!forced && Math.abs(prio) < 0.08 && rng.chance(0.45)) {
+    match.push({
+      kind: 'note', title: '', winner: null, score: 0,
+      outcome: rng.pick([
+        `Hai đội dàn trận quanh ${objectiveLabel(match, main)} nhưng không ai dám vào trước. Mục tiêu vẫn còn đó…`,
+        `${label.blue} và ${label.red} cắm mắt quanh ${objectiveLabel(match, main)}, chờ đối phương sơ hở.`,
+      ]),
+    }, minute);
+    match.retry[main] = minute + rng.between(0.9, 1.5);
+    return 0;
+  }
+  const late = minute >= 14 || forced || main === 'baron' || main === 'elder';
+  const indexes = late ? [0, 1, 2, 3, 4] : OBJECTIVE_FIGHTERS[main];
+  const name = objectiveLabel(match, main);
+  let edge = clamp(prio * 0.35, -0.12, 0.12);
+  let intro = null;
+  let title = late ? `Giao tranh tổng ở ${name}` : `Tranh ${name}`;
+  // Baron bait: the team on Baron is hit from behind while the boss still hits them.
+  if (main === 'baron' && rng.chance(0.3)) {
+    edge = -sign(leader) * 0.07;
+    intro = rng.pick([
+      `${label[leader]} vào ăn Baron khi chưa đủ tầm nhìn, ${label[other(leader)]} bọc hậu!`,
+      `${label[leader]} đánh Baron, máu Baron còn một nửa thì ${label[other(leader)]} ập tới từ hai phía!`,
+    ]);
+    title = 'Baron bị đánh úp';
+  }
+  if (main === 'elder') {
+    intro = match.soul && rng.chance(0.6)
+      ? `${label[other(match.soul.side)]} không còn gì để mất: thua là thua game, thắng là có cơ hội lật kèo.`
+      : 'Giao tranh sinh tử ở Rồng Ngàn Tuổi!';
+  }
+  const before = match.timers[main];
+  const score = teamFight(match, {
+    minute, title, context: late ? 'teamfight' : 'objective', reward: main, indexes, edge, intro,
+    swingScale: main === 'elder' ? 2 : main === 'baron' ? 1.2 : 1,
+    preview: main, previewDrake: name,
+  });
+  if (match.timers[main] === before) match.retry[main] = minute + rng.between(0.8, 1.4);
+  // A clean win lets the winner rotate to the second objective as well.
+  if (second && Math.abs(score) >= 0.22 && match.timers[second] <= minute + 0.5 && Math.max(match.towers.blue, match.towers.red) < towerTotal(match)) {
+    const side = score > 0 ? 'blue' : 'red';
+    const highlights = [];
+    const taken = takeAlone(match, side, second, minute + 0.5, { highlights, quiet: true });
+    match.push({
+      kind: 'objective', preview: null, title: `Xoay sang ${objectiveLabel(match, second)}`, winner: taken.stolen ? other(side) : side, score: sign(side) * 0.2,
+      outcome: taken.stolen ? taken.text : `Thắng giao tranh xong, ${label[side]} xoay sang lấy luôn ${taken.name}. ${label[other(side)]} còn đang chờ hồi sinh.`,
+      highlights,
+      reasons: [`${label[side]} thắng giao tranh nên đối phương không thể ra tranh chấp`],
+    }, minute + 0.5);
+  }
+  return score;
+}
+
 // ---------- Summoner's Rift ----------
 
 export function simulateGame(data, setup) {
@@ -803,7 +1294,10 @@ export function simulateGame(data, setup) {
     const red = clear('red');
     const score = ratioScore(blue.power, red.power, 2.5) * 0.5;
     const winner = match.winnerOf(score);
-    if (winner) match.award(winner, [1], 150);
+    if (winner) {
+      match.award(winner, [1], 150);
+      match.gainXp(winner, [1], 120);
+    }
     const fast = winner === 'blue' ? blue : red;
     const slow = winner === 'blue' ? red : blue;
     const route = (side) => (rng.chance(0.5) ? `${match.name(side, 1)} bắt đầu ở Bùa ${rng.pick(['Đỏ', 'Xanh'])}, hướng về phía ${rng.pick(['đường trên', 'đường dưới'])}` : `${match.name(side, 1)} dọn full rừng`);
@@ -845,10 +1339,14 @@ export function simulateGame(data, setup) {
             ? `${winnerNames} dọn rừng nhanh hơn và cướp bãi quái của ${loserNames}.`
             : rng.pick([`${winnerNames} ép đường, ăn nhiều lính hơn ${loserNames}.`, `${winnerNames} cấu máu liên tục, ${loserNames} phải đứng sau lính.`]);
         }
-        match.award(winner, indexes, 450 * margin + 100);
-        for (const index of indexes) match.units[winner][index].csBonus += round(margin * 25);
-        if (margin >= 0.2 && withKills) match.units[winner].forEach((unit, index) => { if (indexes.includes(index)) unit.bonusLevel = 1; });
-        void loser;
+        match.award(winner, indexes, 200 * margin + 80);
+        for (const index of indexes) {
+          match.units[winner][index].csBonus += round(margin * 18 + match.rng.between(0, 4));
+          match.units[loser][index].csBonus -= round(margin * 22 + match.rng.between(0, 5));
+        }
+        // The winner pushes the wave and soaks XP; the loser is zoned away from it.
+        match.gainXp(winner, indexes, margin * 350);
+        match.gainXp(loser, indexes, -margin * 350);
       }
       laneResults[lane] = (laneResults[lane] ?? 0) + score;
       const curve = withKills && indexes.length === 1 ? laneCurve(data, match.units.blue[indexes[0]], match.units.red[indexes[0]]) : null;
@@ -885,7 +1383,7 @@ export function simulateGame(data, setup) {
       const power = (gankProfile.cc.seconds + allyCc) * 0.6 + gankProfile.burst / target.hp - escape - killTime / 8 + jungler.mobility * 0.2 - vision;
       if (!best || power > best.power) best = { power, index, lane, ally, target, gank: gankProfile, escape };
     }
-    const success = best.power > 0.6;
+    const success = best.power + rng.normal() * 0.35 > 0.6;
     const highlights = [];
     let outcome;
     if (success) {
@@ -927,7 +1425,7 @@ export function simulateGame(data, setup) {
   const dive = (minute) => {
     const lane = rng.pick(['top', 'mid', 'bottom']);
     const indexes = laneIndexes[lane];
-    const leader = (laneResults[lane] ?? 0) >= 0 ? 'blue' : 'red';
+    const leader = match.sideOf(laneResults[lane] ?? 0);
     if (Math.abs(laneResults[lane] ?? 0) < 0.05) return;
     const attackers = [...indexes, 1];
     const { score, groups } = laneScore(match, indexes, minute, 'lane');
@@ -947,7 +1445,7 @@ export function simulateGame(data, setup) {
     }, minute);
   };
   const roam = (minute) => {
-    const side = laneResults.mid >= 0 ? 'blue' : 'red';
+    const side = match.sideOf(laneResults.mid ?? 0);
     const roamer = match.states(side, minute, [2])[0];
     const target = rng.pick([0, 3]);
     const success = roamer.mobility > 0 && Math.abs(laneResults.mid ?? 0) > 0.04;
@@ -965,7 +1463,7 @@ export function simulateGame(data, setup) {
   };
   const counterJungle = (minute) => {
     const { score, groups, blueNames, redNames } = laneScore(match, [1], minute, 'skirmish');
-    const side = score >= 0 ? 'blue' : 'red';
+    const side = match.sideOf(score);
     match.award(side, [1], 250);
     match.units[side][1].csBonus += 8;
     match.push({
@@ -980,7 +1478,7 @@ export function simulateGame(data, setup) {
   const visionWar = (minute) => {
     const support = (side) => match.states(side, minute, [4])[0];
     const value = (side) => support(side).mobility * 0.3 + (['catcher', 'warden', 'enchanter'].includes(support(side).profile.roles[0]) ? 0.5 : 0) + match.wards[side] * 0.02;
-    const side = value('blue') >= value('red') ? 'blue' : 'red';
+    const side = match.sideOf(value('blue') - value('red'));
     match.wards[side] += 4;
     match.wardsCleared[side] += 3;
     match.push({
@@ -991,97 +1489,144 @@ export function simulateGame(data, setup) {
   };
   sideStories.push(dive, roam, counterJungle, visionWar);
 
-  // Early and mid game.
-  laneEvents(3, 'Đi đường cấp 3', false);
-  scuttle(4.1);
-  const firstGanker = rng.pick(SIDES);
-  gank(firstGanker, rng.between(4.6, 5));
-  match.lastScore = teamFight(match, { minute: rng.between(5.2, 6), title: `Tranh ${DRAGONS[match.dragonOrder[0]].name}`, context: 'objective', reward: 'dragon', indexes: [1, 2, 3, 4], preview: 'dragon', previewDrake: DRAGONS[match.dragonOrder[0]].name });
-  let nextDragon = match.events.at(-1).minute + 5;
-  laneEvents(7, 'Đi đường cấp 6 (có chiêu cuối)', true);
-  teamFight(match, { minute: 8.2, title: 'Tranh Ấu Trùng Hư Không', context: 'objective', reward: 'grubs', indexes: [0, 1, 2], preview: 'grubs' });
-  const stories = rng.shuffle(sideStories);
-  const storyTimes = [9, 10.6].map((base) => base + rng.between(0, 0.6));
-  gank(other(firstGanker), storyTimes[0]);
-  stories[0](storyTimes[1]);
-  const dragonTwo = Math.max(nextDragon, 11.3);
-  teamFight(match, { minute: dragonTwo, title: `Tranh ${DRAGONS[match.dragonOrder[match.dragons.blue.length + match.dragons.red.length]].name}`, context: 'objective', reward: 'dragon', indexes: [1, 2, 3, 4], preview: 'dragon', previewDrake: DRAGONS[match.dragonOrder[match.dragons.blue.length + match.dragons.red.length]].name });
-  nextDragon = dragonTwo + 5;
-  stories[1](12.3);
-
-  // Outer towers when plates fall.
-  let minute = 13.2;
-  for (const [lane, indexes] of [['top', [0]], ['mid', [2]], ['bottom', [3, 4]]]) {
-    const { groups, score: raw, blueNames, redNames } = laneScore(match, indexes, minute, 'siege');
-    const score = raw * 0.7 + clamp(laneResults[lane] ?? 0, -0.5, 0.5) * 0.3;
-    const winner = match.winnerOf(score);
-    let outcome = `Đường ${LANE_LABELS[lane]} giằng co, trụ ngoài của cả hai bên vẫn đứng vững.`;
-    if (winner) {
-      const taken = takeTowers(match, winner, minute, 1, Math.abs(score));
-      match.award(winner, indexes, 480);
-      outcome = `${winner === 'blue' ? blueNames : redNames} ăn ${Math.min(5, 2 + round(Math.abs(score) * 10))} mảnh giáp trụ${taken ? ' và phá trụ ngoài' : ''} đường ${LANE_LABELS[lane]}.${taken ? towerText(match, winner, taken) : ''}`;
-    }
-    match.push({ kind: 'tower', preview: 'tower', title: `Công trụ ngoài · ${LANE_LABELS[lane]}`, matchup: `${blueNames} vs ${redNames}`, winner, score: Math.round(score * 100) / 100, outcome, reasons: winner ? topReasons(groups, score) : [], groups: groupTable(groups) }, minute);
-    minute += 0.4;
-  }
-  teamFight(match, { minute: 15 + rng.between(0, 0.5), title: 'Tranh Sứ Giả Khe Nứt', context: 'objective', reward: 'herald', indexes: [0, 1, 2], preview: 'herald' });
-  const dragonThree = Math.max(nextDragon, 16.8);
-  match.lastScore = teamFight(match, { minute: dragonThree, title: `Giao tranh tổng ở ${DRAGONS[match.dragonOrder[match.dragons.blue.length + match.dragons.red.length]].name}`, context: 'teamfight', reward: 'dragon', preview: 'dragon', previewDrake: DRAGONS[match.dragonOrder[match.dragons.blue.length + match.dragons.red.length]].name });
-  nextDragon = dragonThree + 5;
-  pickOff(match, 18.6, usedPicks);
-  stories[2](19.4);
-
-  // Late game: the next event is whichever objective is up, in a seeded order.
-  const leaderSide = (at) => {
-    const lead = match.teamGold('blue', at) - match.teamGold('red', at) + (match.towers.blue - match.towers.red) * 800;
-    return lead >= 0 ? 'blue' : 'red';
+  // Objective timers (real game): Dragon 5:00 then 5 min after each kill, Voidgrubs 8:00 (gone at
+  // 13:45), Rift Herald 14:00 (gone at 19:45), Baron 20:00 then 6 min, Elder 6 min after a Soul.
+  match.timers = { dragon: 5, grubs: 8, herald: 14, baron: 20, elder: Infinity };
+  match.retry = {};
+  match.setupDelay = {};
+  const DESPAWN = { grubs: 13.75, herald: 19.75 };
+  const SETUP = { dragon: [0.1, 0.9], grubs: [0.2, 2.6], herald: [0.2, 1.6], baron: [0.3, 1.5], elder: [0.2, 0.8] };
+  // When can the teams next play for this objective? (spawn + time to set up vision and push lanes)
+  const windowAt = (objective) => {
+    const timer = match.timers[objective];
+    if (!Number.isFinite(timer)) return Infinity;
+    match.setupDelay[objective] ??= rng.between(...SETUP[objective]);
+    const at = Math.max(timer + match.setupDelay[objective], match.retry[objective] ?? 0);
+    return at >= (DESPAWN[objective] ?? Infinity) ? Infinity : at;
   };
-  const dominance = (score) => clamp(Math.abs(score) / 0.4, 0, 1);
-  let nextBaron = 20;
-  let nextElder = Infinity;
-  minute = 20.6 + (1 - dominance(match.lastScore)) * 1.5;
-  let baronCount = 0;
-  while (!match.result) {
-    if (minute >= 42) {
-      match.lastScore = teamFight(match, { minute, title: 'Giao tranh quyết định', context: 'teamfight', reward: 'teamfight', decisive: true, preview: 'teamfight' });
-      if (checkEnd(match, minute, match.lastScore)) break;
-      minute += 2;
+  const despawn = (until) => {
+    for (const [objective, at] of Object.entries(DESPAWN)) {
+      if (Number.isFinite(match.timers[objective]) && until >= at) {
+        match.timers[objective] = Infinity;
+        match.push({ kind: 'note', title: '', winner: null, score: 0, outcome: objective === 'grubs'
+          ? 'Ấu Trùng Hư Không đã biến mất, không đội nào lấy được.'
+          : 'Sứ Giả Khe Nứt rời đi, nhường chỗ cho Baron Nashor.' }, at);
+      }
+    }
+  };
+  // Every objective that is up (or about to spawn) when a window opens is in play together.
+  const runWindow = (objectives, at) => {
+    const available = objectives.filter((objective) => match.timers[objective] <= at + 0.6 && windowAt(objective) < Infinity);
+    const start = Math.max(at, ...available.map((objective) => match.timers[objective]));
+    return objectiveWindow(match, start, available);
+  };
+  const lastMinute = () => match.events.at(-1).minute;
+
+  // Early game.
+  laneEvents(3, 'Đi đường cấp 3', false);
+  scuttle(3.9);
+  const firstGanker = rng.pick(SIDES);
+  gank(firstGanker, rng.between(4.3, 4.8));
+
+  // 5:00–20:00: scripted lane stories interleaved with objective windows as they come up.
+  const stories = rng.shuffle(sideStories);
+  const outerTowers = (start) => {
+    let minute = start;
+    for (const [lane, indexes] of [['top', [0]], ['mid', [2]], ['bottom', [3, 4]]]) {
+      const { groups, score: raw, blueNames, redNames } = laneScore(match, indexes, minute, 'siege');
+      const score = raw * 0.7 + clamp(laneResults[lane] ?? 0, -0.5, 0.5) * 0.3;
+      const winner = match.winnerOf(score);
+      let outcome = `Đường ${LANE_LABELS[lane]} giằng co, trụ ngoài của cả hai bên vẫn đứng vững.`;
+      if (winner) {
+        const grubBoost = match.grubs[winner] ? 0.05 : 0;
+        const taken = takeTowers(match, winner, minute, 1, Math.abs(score) + grubBoost);
+        match.award(winner, indexes, 480);
+        outcome = `${winner === 'blue' ? blueNames : redNames} ăn ${Math.min(5, 2 + round(Math.abs(score) * 10))} mảnh giáp trụ${taken ? ' và phá trụ ngoài' : ''} đường ${LANE_LABELS[lane]}.${taken ? towerText(match, winner, taken) : ''}${taken && grubBoost ? ' Ấu Trùng Hư Không giúp phá trụ nhanh hơn.' : ''}`;
+      }
+      match.push({ kind: 'tower', preview: 'tower', title: `Công trụ ngoài · ${LANE_LABELS[lane]}`, matchup: `${blueNames} vs ${redNames}`, winner, score: Math.round(score * 100) / 100, outcome, reasons: winner ? topReasons(groups, score) : [], groups: groupTable(groups) }, minute);
+      minute += 0.4;
+    }
+  };
+  const agenda = [
+    { at: 7, run: (at) => laneEvents(at, 'Đi đường cấp 6 (có chiêu cuối)', true) },
+    { at: 9 + rng.between(0, 0.8), run: (at) => gank(other(firstGanker), at) },
+    { at: 10.4 + rng.between(0, 0.8), run: (at) => stories[0](at) },
+    { at: 12 + rng.between(0, 0.6), run: (at) => stories[1](at) },
+    { at: 13.3, run: (at) => outerTowers(at) },
+    { at: 17.6 + rng.between(0, 0.8), run: (at) => pickOff(match, at, usedPicks) },
+    { at: 19 + rng.between(0, 0.4), run: (at) => stories[2](at) },
+  ];
+  const midObjectives = ['dragon', 'grubs', 'herald'];
+  match.lastScore = 0;
+  while (agenda.length) {
+    const clock = lastMinute() + 0.3;
+    const nextObjective = Math.min(...midObjectives.map(windowAt));
+    if (nextObjective < agenda[0].at && nextObjective < 19.9) {
+      const at = Math.max(clock, nextObjective);
+      despawn(at);
+      const due = midObjectives.filter((objective) => windowAt(objective) <= at + 0.6);
+      if (due.length) match.lastScore = runWindow(due, at);
       continue;
     }
-    const soulTaken = Boolean(match.soul);
-    if (soulTaken && nextElder === Infinity) nextElder = minute + 6;
-    const options = [];
-    if (minute >= nextBaron) options.push(['baron', 3]);
-    if (!soulTaken && minute >= nextDragon) options.push(['dragon', 2]);
-    if (soulTaken && minute >= nextElder) options.push(['elder', 4]);
-    options.push(['siege', 1.5], ['pick', 1], ['teamfight', 1]);
-    if (minute > 24) options.push(['split', 0.8]);
-    const totalWeight = options.reduce((sum, [, weight]) => sum + weight, 0);
-    let roll = rng.next() * totalWeight;
-    const kind = options.find(([, weight]) => (roll -= weight) < 0)?.[0] ?? 'siege';
-    if (kind === 'baron') {
-      baronCount += 1;
-      match.lastScore = teamFight(match, { minute, title: baronCount === 1 ? 'Giao tranh tổng ở Baron' : `Giao tranh tổng ở Baron (lần ${baronCount})`, context: 'objective', reward: 'baron', preview: 'baron' });
-      nextBaron = minute + 6;
-    } else if (kind === 'dragon') {
-      const element = match.dragonOrder[match.dragons.blue.length + match.dragons.red.length];
-      match.lastScore = teamFight(match, { minute, title: `Giao tranh tổng ở ${DRAGONS[element].name}`, context: 'teamfight', reward: 'dragon', preview: 'dragon', previewDrake: DRAGONS[element].name });
-      nextDragon = minute + 5;
-    } else if (kind === 'elder') {
-      match.lastScore = teamFight(match, { minute, title: 'Giao tranh tổng ở Rồng Ngàn Tuổi', context: 'teamfight', reward: 'elder', preview: 'elder' });
-      nextElder = minute + 6;
-    } else if (kind === 'pick') {
-      pickOff(match, minute, usedPicks);
-    } else if (kind === 'split') {
-      splitPush(match, minute);
-    } else {
-      const attacker = leaderSide(minute);
-      match.lastScore = teamFight(match, kind === 'siege'
-        ? { minute, title: `${label[attacker]} công trụ`, context: 'siege', reward: 'siege', attacker, preview: 'siege', previewSide: attacker }
-        : { minute, title: 'Giao tranh tổng giữa bản đồ', context: 'teamfight', reward: 'teamfight', preview: 'teamfight' });
+    const item = agenda.shift();
+    const at = Math.max(clock, item.at);
+    despawn(at);
+    item.run(at);
+  }
+  despawn(20);
+
+  // Late game: Baron, Dragon or Elder when they are up, otherwise sieges, picks and split pushes.
+  const leaderSide = (at) => {
+    const lead = match.teamGold('blue', at) - match.teamGold('red', at) + (match.towers.blue - match.towers.red) * 800;
+    return match.sideOf(lead);
+  };
+  const dominance = (score) => clamp(Math.abs(score) / 0.4, 0, 1);
+  const lateObjectives = () => ['baron', 'elder', ...(match.soul ? [] : ['dragon'])];
+  let minute = Math.max(lastMinute() + 0.5, 20.3 + (1 - dominance(match.lastScore)) * 1);
+  // The next play comes sooner when a team holds Elder or Baron: it pushes before the buff ends.
+  const nextMinute = () => {
+    let next = lastMinute() + 1.2 + (1 - dominance(match.lastScore)) * 1.6 + rng.between(0, 0.5);
+    for (const side of SIDES) {
+      const until = Math.max(match.elderUntil[side], match.baronUntil[side]);
+      if (until > lastMinute() + 0.6) next = Math.min(next, lastMinute() + rng.between(0.6, Math.min(1.4, until - lastMinute() - 0.2)));
     }
-    if (checkEnd(match, minute, match.lastScore)) break;
-    minute += 1.5 + (1 - dominance(match.lastScore)) * 2 + rng.between(0, 0.4);
+    return next;
+  };
+  while (!match.result) {
+    // A team with Elder or Baron runs at the towers while the buff lasts.
+    const buffed = SIDES.find((side) => minute <= match.elderUntil[side] || (minute <= match.baronUntil[side] && rng.chance(0.75)));
+    if (minute >= 36 && !buffed) {
+      match.lastScore = teamFight(match, { minute, title: 'Giao tranh quyết định', context: 'teamfight', reward: 'teamfight', decisive: true, preview: 'teamfight' });
+      if (checkEnd(match, minute, match.lastScore)) break;
+      minute = lastMinute() + 2;
+      continue;
+    }
+    const soon = Math.min(...lateObjectives().map(windowAt));
+    if (buffed) {
+      const elder = minute <= match.elderUntil[buffed];
+      match.lastScore = teamFight(match, {
+        minute, title: `${label[buffed]} công trụ với ${elder ? 'bùa Rồng Ngàn Tuổi' : 'bùa Baron'}`, context: 'siege', reward: 'siege', attacker: buffed,
+        edge: (buffed === 'blue' ? 1 : -1) * (elder ? 0.1 : 0.03), preview: 'siege', previewSide: buffed,
+      });
+    } else if (soon <= minute + 0.6 && rng.chance(0.8)) {
+      match.lastScore = runWindow(lateObjectives(), Math.max(minute, soon));
+    } else {
+      const options = [['siege', 1.5], ['pick', 1.2], ['teamfight', 0.8]];
+      if (minute > 24) options.push(['split', 0.9]);
+      const totalWeight = options.reduce((sum, [, weight]) => sum + weight, 0);
+      let roll = rng.next() * totalWeight;
+      const kind = options.find(([, weight]) => (roll -= weight) < 0)?.[0] ?? 'siege';
+      if (kind === 'pick') pickOff(match, minute, usedPicks);
+      else if (kind === 'split') splitPush(match, minute);
+      else {
+        const attacker = leaderSide(minute);
+        match.lastScore = teamFight(match, kind === 'siege'
+          ? { minute, title: `${label[attacker]} công trụ`, context: 'siege', reward: 'siege', attacker, preview: 'siege', previewSide: attacker }
+          : { minute, title: 'Giao tranh tổng giữa bản đồ', context: 'teamfight', reward: 'teamfight', preview: 'teamfight' });
+      }
+    }
+    if (checkEnd(match, lastMinute(), match.lastScore)) break;
+    minute = nextMinute();
   }
   return summary(match);
 }
@@ -1094,7 +1639,7 @@ function splitPush(match, minute) {
   const mine = match.states(side, minute, [0])[0];
   const theirs = match.states(enemy, minute, [0])[0];
   const { groups } = laneGroups(match.data, mine, theirs, phaseOf(minute), 'lane');
-  const score = weighted(groups);
+  const score = weighted(groups) + rng.normal() * 0.07;
   const success = score > 0.03;
   const highlights = success
     ? killScene(match, { winner: side, winIdx: [0], loseIdx: [0], count: score > 0.15 ? 1 : 0, minute }).lines
@@ -1146,7 +1691,7 @@ export function simulateAram(data, setup) {
       const redStates = match.states('red', minute);
       const range = (states) => states.reduce((sum, state) => sum + maxRange(state), 0) / states.length;
       const { groups } = teamGroups(data, blueStates, redStates, phaseOf(minute * 2), 'aram', { a: 1, b: 1 }, { a: label.blue, b: label.red });
-      const score = weighted(groups) * 0.6 + ratioScore(range(blueStates), range(redStates), 2) * 0.4;
+      const score = weighted(groups) * 0.6 + ratioScore(range(blueStates), range(redStates), 2) * 0.4 + rng.normal() * 0.06;
       const winner = match.winnerOf(score);
       if (winner) match.award(winner, [0, 1, 2, 3, 4], 250);
       match.push({
@@ -1158,7 +1703,7 @@ export function simulateAram(data, setup) {
       }, minute);
       lastScore = score;
     } else {
-      const attacker = match.teamGold('blue', minute) + match.towers.blue * 800 >= match.teamGold('red', minute) + match.towers.red * 800 ? 'blue' : 'red';
+      const attacker = match.sideOf(match.teamGold('blue', minute) + match.towers.blue * 800 - match.teamGold('red', minute) - match.towers.red * 800);
       lastScore = teamFight(match, kind === 'siege'
         ? { minute, title: `${label[attacker]} đẩy trụ`, context: 'aram', reward: 'siege', attacker, preview: 'aramSiege', previewSide: attacker }
         : { minute, title: decisive ? 'Giao tranh quyết định' : rng.pick(['Giao tranh tổng trên cầu', 'Lao vào giao tranh', 'Giao tranh ở bãi máu']), context: 'aram', reward: 'teamfight', decisive, preview: 'aramFight' });

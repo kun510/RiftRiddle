@@ -143,3 +143,28 @@ test('every champion has a hand-checked crowd control and mobility entry', () =>
   assert.ok(!ability('Garen', 'Q').flags.dash);
   assert.ok(ability('Tryndamere', 'R').flags.invulnerable);
 });
+
+test('objectives play out in different ways and levels follow experience', () => {
+  const pools = [
+    ['Malphite', 'LeeSin', 'Ahri', 'Jinx', 'Thresh'], ['Yasuo', 'Amumu', 'Zed', 'Ezreal', 'Lulu'],
+    ['Darius', 'Vi', 'Syndra', 'Caitlyn', 'Nami'], ['Ornn', 'Sejuani', 'Orianna', 'Kaisa', 'Rakan'],
+  ];
+  const ways = new Set();
+  let levelGaps = 0;
+  for (let game = 0; game < 24; game += 1) {
+    const blueIds = pools[game % 4];
+    const redIds = pools[(game + 1) % 4];
+    const result = simulateGame(data, { blue: team('Xanh', blueIds, redIds), red: team('Đỏ', redIds, blueIds), seed: `objectives-${game}` });
+    for (const event of result.events) {
+      if (/^Ăn lẻ/.test(event.title)) ways.add('solo');
+      if (/^(Tranh|Giao tranh tổng ở)/.test(event.title)) ways.add('contested');
+      if (/^(Đổi mục tiêu|Ăn cả)/.test(event.title)) ways.add('two at once');
+    }
+    const players = result.events.filter((event) => event.minute <= 15).at(-1).hud.players;
+    levelGaps += players.blue.filter((player, index) => player.level !== players.red[index].level).length;
+    // Dragons stop after a Soul; a team never has more than four.
+    for (const side of ['blue', 'red']) assert.ok(result.events.at(-1).hud.dragons[side].length <= 4);
+  }
+  assert.deepEqual([...ways].sort(), ['contested', 'solo', 'two at once']);
+  assert.ok(levelGaps > 24, 'lanes should not all share the same level at 15:00');
+});

@@ -842,11 +842,12 @@ function renderLoadout(series) {
     const runes = loadout.runes?.[championId] ?? {};
     const slots = build.map((itemId, index) => {
       const item = itemById.get(itemId);
-      return `<label class="loadout-slot" title="${escapeHtml(item ? `${item.plain ? `${item.plain} — ` : ''}${item.stats}${item.passive ? ` — ${item.passive}` : ''}` : 'Để trống: máy chọn món hợp lý theo tướng và đội đối thủ')}">
-        <span>Món ${index + 1}${recommended[index] && recommended[index] === itemId ? ' ★' : ''}</span>
+      const move = (step, symbol, hint) => `<button class="slot-move" type="button" data-move-champion="${escapeHtml(championId)}" data-move-slot="${index}" data-move-step="${step}" title="${hint}" ${disabled || index + step < 0 || index + step > 5 ? 'disabled' : ''}>${symbol}</button>`;
+      return `<div class="loadout-slot" title="${escapeHtml(item ? `${item.plain ? `${item.plain} — ` : ''}${item.stats}${item.passive ? ` — ${item.passive}` : ''}` : 'Để trống: máy chọn món hợp lý theo tướng và đội đối thủ')}">
+        <span class="slot-head">${move(-1, '◀', 'Mua sớm hơn')}<span>Món ${index + 1}${recommended[index] && recommended[index] === itemId ? ' ★' : ''}</span>${move(1, '▶', 'Mua muộn hơn')}</span>
         <select class="text-input" data-champion="${escapeHtml(championId)}" data-slot="${index}" ${disabled}>${itemOptions(itemId, recommended)}</select>
         <small>${escapeHtml(item?.stats ?? 'Máy chọn khi vào trận')}</small>
-      </label>`;
+      </div>`;
     }).join('');
     return `<article class="loadout-champion">
       <h4>${aram ? '' : `${LANE_LABELS[lane]} · `}${escapeHtml(championName(championId))}</h4>
@@ -935,6 +936,10 @@ function renderHud(battle, game, aram) {
     hud.baron ? `Bùa Baron ${SIDE_LABELS[hud.baron.side]} còn ${hud.baron.remaining}` : '',
     hud.elder ? `Bùa Rồng Ngàn Tuổi ${SIDE_LABELS[hud.elder.side]} còn ${hud.elder.remaining}` : '',
   ].filter(Boolean);
+  const OBJECTIVE_HUD = { dragon: '🐉 Rồng', grubs: '🪲 Ấu Trùng', herald: '👁 Sứ Giả', baron: '🟣 Baron', elder: '🔥 Ngàn Tuổi' };
+  const timers = Object.entries(hud.objectives ?? {})
+    .map(([key, value]) => `<span class="hud-timer${value === 'up' ? ' hud-timer-up' : ''}">${OBJECTIVE_HUD[key]} ${value === 'up' ? 'đang có' : escapeHtml(value)}</span>`)
+    .join('');
   const rows = (key) => (hud.players[key] ?? []).map((player) => `<tr class="hud-row-${key}">
       <td>${aram ? '' : `${LANE_LABELS[player.lane]} · `}${escapeHtml(player.skin ?? player.name)}</td>
       <td>${player.level}</td><td>${player.kills}/${player.deaths}/${player.assists}</td><td>${player.cs}</td><td>${(player.gold / 1000).toFixed(1)}k</td>
@@ -942,6 +947,7 @@ function renderHud(battle, game, aram) {
     </tr>`).join('');
   return `<section class="battle-hud" aria-label="Bảng thông số trực tiếp">
     <div class="hud-top">${side('blue')}<div class="hud-clock">${escapeHtml(hud.time)}${buffs.length ? `<small>${buffs.map(escapeHtml).join('<br>')}</small>` : ''}</div>${side('red')}</div>
+    ${timers ? `<div class="hud-timers">${timers}</div>` : ''}
     <details class="hud-details" ${openBattleDetails.has('hud') ? 'open' : ''} data-key="hud">
       <summary>Bảng KDA · lính · vàng · trang bị</summary>
       <table><thead><tr><th>Tướng</th><th>Cấp</th><th>KDA</th><th>Lính</th><th>Vàng</th><th>Trang bị</th></tr></thead>
@@ -1109,6 +1115,17 @@ function setupDraftControls() {
       select.addEventListener('change', () => {
         const loadout = currentLoadout();
         loadout.items[select.dataset.champion][Number(select.dataset.slot)] = select.value || null;
+        sendLoadout(loadout);
+      });
+    });
+    roomScreen.querySelectorAll('button[data-move-slot]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const loadout = currentLoadout();
+        const build = loadout.items[button.dataset.moveChampion];
+        const from = Number(button.dataset.moveSlot);
+        const to = from + Number(button.dataset.moveStep);
+        if (!build || to < 0 || to >= build.length) return;
+        [build[from], build[to]] = [build[to], build[from]];
         sendLoadout(loadout);
       });
     });
