@@ -1,6 +1,6 @@
 import { createTerminal } from './terminal.js';
 
-const socket = window.io({ transports: ['websocket', 'polling'] });
+const socket = window.io();
 const homeScreen = document.querySelector('#home-screen');
 const roomScreen = document.querySelector('#room-screen');
 const nameInput = document.querySelector('#player-name');
