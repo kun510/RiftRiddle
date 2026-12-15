@@ -631,24 +631,24 @@ function renderRoom() {
           ? 'Mở thêm 1 kỹ năng'
           : `Gợi ý sau ${hintAttemptsRemaining} lượt đoán sai nữa`;
     const hintButton = !isClassic
-      ? `<button id="hint-button" class="button button-secondary hint-button" ${roomState.hintAvailable ? '' : 'disabled'}>${escapeHtml(hintButtonLabel)}</button>`
+      ? `<button id="hint-button" class="button button-secondary hint-button" type="button" ${roomState.hintAvailable ? '' : 'disabled'}>${escapeHtml(hintButtonLabel)}</button>`
       : '';
     const timerLabel = roomState.timerSeconds
       ? `<span class="turn-timer" id="turn-timer" aria-label="Thời gian còn lại"></span>`
       : '<span class="turn-timer">⏱ Không giới hạn</span>';
     mainContent = `<div class="turn-banner ${isMyTurn ? '' : 'waiting'}"><span class="turn-indicator"></span><span class="turn-banner-message">${isMyTurn ? `<strong>Đến lượt bạn.</strong> ${turnPrompt}` : `Đang chờ ${escapeHtml(currentPlayer?.name ?? 'đối thủ')} đoán.`}</span>${timerLabel}</div>
-      <section class="guess-area">
-        <h3>Đoán một vị tướng</h3>
-        <p>Chọn một cái tên trong danh sách. Dùng ↑/↓ để chọn, Enter để xác nhận; nhấn Enter lần nữa để đoán.</p>
-        <div class="champion-select-row">
-          <div class="champion-picker">
-            <input id="guess-champion" class="text-input" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="guess-champion-list" placeholder="Nhập tên tướng..." autocomplete="off" ${isMyTurn ? '' : 'disabled'}>
-            <div id="guess-champion-list" class="champion-suggestions" role="listbox" hidden></div>
-          </div>
-          <button id="guess-button" class="button button-primary" ${isMyTurn ? '' : 'disabled'}>Đoán tướng <span>→</span></button>
+      <section class="guess-area guess-dock">
+        <div class="champion-picker">
+          <input id="guess-champion" class="text-input dock-input" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="guess-champion-list" placeholder="${isMyTurn ? 'Nhập tên tướng để đoán…' : 'Chờ đến lượt của bạn…'}" autocomplete="off" ${isMyTurn ? '' : 'disabled'}>
+          <div id="guess-champion-list" class="champion-suggestions" role="listbox" hidden></div>
         </div>
-        ${hintButton}
-      </section>`;
+        <div class="dock-bar">
+          <span class="dock-hint">↑/↓ chọn · Enter xác nhận</span>
+          ${hintButton}
+          <button id="guess-button" class="dock-send" type="button" title="Đoán tướng" aria-label="Đoán tướng" ${isMyTurn ? '' : 'disabled'}>↑</button>
+        </div>
+      </section>
+      <div class="dock-spacer" aria-hidden="true"></div>`;
   } else {
     mainContent = `<div class="result-banner">
         <h2>${winner?.isSelf ? 'Bạn đã đoán đúng!' : `${escapeHtml(winner?.name ?? 'Đối thủ')} đã chiến thắng!`}</h2>
