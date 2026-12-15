@@ -368,8 +368,9 @@ function publicState(room, selfId) {
   return state;
 }
 
-function broadcastState(room) {
+function broadcastState(room, skipId = null) {
   for (const id of room.players.keys()) {
+    if (id === skipId) continue;
     io.to(id).emit('room:state', publicState(room, id));
   }
 }
@@ -700,7 +701,9 @@ async function getModeHint(championId, gameMode) {
 
 // ---------- TFT 1v1 (disguised as a terminal on the client) ----------
 
-const TFT_INIT_MS = 15000;
+const TFT_INIT_MS = 45000;
+// A fight only starts once both players are ready; this is just a safety net against a stuck room.
+const TFT_PLAN_FALLBACK_MS = 3 * 60 * 1000;
 
 function clearTftTimer(room) {
   if (room.tftTimer) clearTimeout(room.tftTimer);
@@ -750,8 +753,8 @@ function tftAfterPick(room, result) {
 function tftBeginRound(room) {
   const tft = room.tft;
   const info = tftBeginRoundState(tft);
-  tft.phaseEndsAt = Date.now() + info.plan * 1000;
-  tftSchedule(room, info.plan * 1000, () => tftEndPlan(room));
+  tft.phaseEndsAt = null;
+  tftSchedule(room, TFT_PLAN_FALLBACK_MS, () => tftEndPlan(room));
 }
 
 function tftEndPlan(room) {
@@ -1650,8 +1653,9 @@ io.on('connection', (socket) => {
       }
     }
     if (!result.ok) return sendError(ack, result.error);
-    ack?.({ ok: true, message: result.message, extra: result.extra });
-    broadcastState(room);
+    // The ack carries the fresh state so the actor sees the change at once; only the peer needs a broadcast.
+    ack?.({ ok: true, message: result.message, extra: result.extra, room: publicState(room, socket.id) });
+    broadcastState(room, socket.id);
   });
 
   socket.on('room:rematch', (_payload, ack) => {

@@ -1,6 +1,6 @@
 import { createTerminal } from './terminal.js';
 
-const socket = window.io();
+const socket = window.io({ transports: ['websocket', 'polling'] });
 const homeScreen = document.querySelector('#home-screen');
 const roomScreen = document.querySelector('#room-screen');
 const nameInput = document.querySelector('#player-name');
@@ -253,6 +253,7 @@ socket.on('connect_error', () => {
 const terminal = createTerminal({
   socket,
   getRoom: () => roomState,
+  applyRoom: (state) => { roomState = state; renderRoom(); },
   getItemName: (id) => itemById.get(String(id))?.name ?? String(id),
   sendChat: (text) => socket.emit('room:chat:send', { text }, (response) => {
     if (!response?.ok) terminal.say(response?.error ?? 'error', 'err');
