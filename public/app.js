@@ -1,3 +1,5 @@
+import { createTerminal } from './terminal.js';
+
 const socket = window.io();
 const homeScreen = document.querySelector('#home-screen');
 const roomScreen = document.querySelector('#room-screen');
@@ -16,6 +18,7 @@ const gameModeLabels = {
   ability: 'Kỹ năng',
   draft: 'Đấu đội BO5',
   aram: 'ARAM BO5',
+  tft: 'Terminal',
 };
 const clueStatusIndicators = {
   correct: ['✓', 'Đúng'],
@@ -107,6 +110,7 @@ function enterRoom(room) {
 
 function returnToHome(code, name) {
   clearSession();
+  terminal.hide();
   roomJoinAttempt += 1;
   clearTimeout(reconnectRetryTimer);
   reconnectRetryTimer = null;
@@ -234,6 +238,10 @@ socket.on('room:chat-message', (message) => {
   roomState.chatMessages ??= [];
   if (roomState.chatMessages.some((existing) => existing.id === message.id)) return;
   roomState.chatMessages.push(message);
+  if (roomState.gameMode === 'tft') {
+    terminal.render();
+    return;
+  }
   renderChatMessages();
 });
 
@@ -241,6 +249,26 @@ socket.on('connect_error', () => {
   if (roomState) showToast('Mất kết nối. Đang thử kết nối lại phòng…');
   else showHomeError('Không thể kết nối máy chủ trò chơi. Hãy tải lại trang.');
 });
+
+const terminal = createTerminal({
+  socket,
+  getRoom: () => roomState,
+  getItemName: (id) => itemById.get(String(id))?.name ?? String(id),
+  sendChat: (text) => socket.emit('room:chat:send', { text }, (response) => {
+    if (!response?.ok) terminal.say(response?.error ?? 'error', 'err');
+  }),
+  onLeave: () => leaveRoomFromTerminal(),
+});
+
+function leaveRoomFromTerminal() {
+  const self = roomState?.players.find((player) => player.isSelf);
+  const code = roomState?.code;
+  const name = self?.name ?? getName();
+  socket.timeout(5000).emit('room:leave', {}, () => {
+    returnToHome(code, name);
+    showToast('Đã rời phòng.');
+  });
+}
 
 function playerById(id) {
   return roomState.players.find((player) => player.id === id);
@@ -511,6 +539,14 @@ let privateNoteScope = '';
 function renderRoom() {
   if (!roomState) return;
   clearInterval(timerInterval);
+  if (roomState.gameMode === 'tft') {
+    homeScreen.classList.add('hidden');
+    roomScreen.classList.add('hidden');
+    terminal.update();
+    return;
+  }
+  terminal.hide();
+  roomScreen.classList.remove('hidden');
   const self = roomState.players.find((player) => player.isSelf);
   const nextPrivateNoteScope = `${roomState.code}:${self?.id ?? ''}`;
   if (privateNoteScope !== nextPrivateNoteScope) {

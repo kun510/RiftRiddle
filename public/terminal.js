@@ -1,0 +1,452 @@
+// Terminal-styled client for the TFT 1v1 mode. To a passer-by it looks like a shell session running
+// a deploy tool: no images, no sounds, keyboard driven, and `Esc Esc` swaps in a fake `tail -f` log.
+const CELL_WIDTH = 13;
+const BOARD_ROWS = ['a', 'b'];
+const FAKE_TITLE = 'zsh — ~/projects/api-gateway';
+const FAKE_FAVICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="5" fill="#1b1f23"/><path d="M7 9l7 7-7 7" stroke="#3fb950" stroke-width="3" fill="none"/><path d="M17 23h9" stroke="#c9d1d9" stroke-width="3"/></svg>')}`;
+
+const esc = (value) => String(value).replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+const pad = (text, width) => {
+  const value = String(text);
+  return value.length >= width ? value.slice(0, width) : value + ' '.repeat(width - value.length);
+};
+const clock = (ms = Date.now()) => new Date(ms).toTimeString().slice(0, 8);
+const mmss = (ms) => {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+};
+const costClass = (cost) => `c${cost}`;
+const BOSS_PATHS = ['/v1/orders', '/v1/users/me', '/v1/auth/refresh', '/healthz', '/v2/invoices', '/v1/catalog?page=3', '/v1/payments/webhook', '/metrics'];
+const BOSS_METHODS = ['GET', 'GET', 'GET', 'POST', 'PUT'];
+
+export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat }) {
+  const screen = document.querySelector('#tft-screen');
+  const view = document.querySelector('#term-view');
+  const input = document.querySelector('#term-cmd');
+  const bossScreen = document.querySelector('#boss-screen');
+  const bossView = document.querySelector('#boss-view');
+  const faviconLink = document.querySelector('link[rel="icon"]') ?? Object.assign(document.createElement('link'), { rel: 'icon' });
+  if (!faviconLink.isConnected) document.head.append(faviconLink);
+
+  const local = {
+    cursor: { row: 1, col: 2 },
+    held: null,
+    selectedItem: 0,
+    scout: false,
+    boss: false,
+    lastEsc: 0,
+    messages: [],
+    visible: false,
+    receivedAt: Date.now(),
+    originalTitle: document.title,
+    originalFavicon: faviconLink.getAttribute('href'),
+    bossLines: [],
+    bossTimer: null,
+    tick: null,
+  };
+
+  // ---------- Messages ----------
+  const say = (text, tone = 'ok') => {
+    local.messages.push({ at: Date.now(), text, tone });
+    if (local.messages.length > 7) local.messages.shift();
+    render();
+  };
+  const fail = (text) => say(text, 'err');
+
+  // ---------- Cursor / board helpers ----------
+  const cellAt = ({ row, col }) => (row < 2 ? `${BOARD_ROWS[row]}${col + 1}` : `z${(row - 2) * 5 + col + 1}`);
+  const rowLength = (row) => (row === 3 ? 4 : 5);
+  const unitAt = (pos) => getRoom()?.tft?.me?.units.find((unit) => unit.pos === pos) ?? null;
+
+  const act = (action) => new Promise((resolve) => {
+    socket.timeout(5000).emit('tft:act', action, (error, response) => {
+      if (error) { fail('timeout: no response from server'); resolve(null); return; }
+      if (!response?.ok) { fail(response?.error ?? 'error'); resolve(null); return; }
+      say(`✔ ${response.message ?? 'ok'}`);
+      for (const line of response.extra ?? []) say(`✔ ${line}`);
+      resolve(response);
+    });
+  });
+
+  // ---------- Commands ----------
+  const HELP = [
+    'keys: 1-5 buy · D roll · F xp · L lock · arrows move cursor · Enter pick up / drop',
+    '      E sell · I cycle item · C equip item · R ready · Tab scout · ` command line · Esc Esc hide',
+    'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · pick N',
+    '      ready · scout · say TEXT · rematch · help · exit',
+  ];
+
+  const runCommand = async (line) => {
+    const [command, ...args] = line.trim().split(/\s+/);
+    const room = getRoom();
+    const tft = room?.tft;
+    switch ((command ?? '').toLowerCase()) {
+      case '': return;
+      case 'help': case '?': HELP.forEach((text) => say(text, 'dim')); return;
+      case 'clear': local.messages = []; render(); return;
+      case 'exit': case 'quit': onLeave(); return;
+      case 'scout': local.scout = !local.scout; render(); return;
+      case 'say': {
+        const text = args.join(' ');
+        if (text) sendChat(text);
+        return;
+      }
+      case 'rematch': socket.emit('room:rematch', {}, (response) => { if (!response?.ok) fail(response?.error ?? 'error'); }); return;
+      case 'ready': case 'r': await readyToggle(); return;
+      case 'buy': case 'b': return tft?.stage === 'init' ? act({ type: 'pick', slot: args[0] }) : act({ type: 'buy', slot: args[0] });
+      case 'pick': return act({ type: 'pick', slot: args[0] });
+      case 'roll': case 'd': return act({ type: 'roll' });
+      case 'xp': case 'f': return act({ type: 'xp' });
+      case 'lock': case 'l': return act({ type: 'lock' });
+      case 'sell': case 'e': return act({ type: 'sell', target: args[0] ?? cellAt(local.cursor) });
+      case 'move': case 'mv': return act({ type: 'move', from: args[0], to: args[1] });
+      case 'item': case 'i': return act({ type: 'item', item: args[0], target: args[1] ?? cellAt(local.cursor) });
+      default: fail(`command not found: ${command} (try 'help')`);
+    }
+  };
+
+  const readyToggle = async () => {
+    const room = getRoom();
+    if (!room) return;
+    if (room.phase === 'lobby' || room.phase === 'finished') {
+      if (room.phase === 'finished') { socket.emit('room:rematch', {}, () => {}); return; }
+      socket.emit('room:ready', {}, (response) => { if (!response?.ok) fail(response?.error ?? 'error'); });
+      return;
+    }
+    await act({ type: 'ready' });
+  };
+
+  // ---------- Keyboard ----------
+  const toggleBoss = () => {
+    local.boss = !local.boss;
+    bossScreen.classList.toggle('hidden', !local.boss);
+    screen.classList.toggle('hidden', local.boss || !local.visible);
+    if (local.boss) {
+      input.blur();
+      local.bossTimer ??= setInterval(addBossLine, 650);
+      while (local.bossLines.length < 28) addBossLine();
+    } else {
+      clearInterval(local.bossTimer);
+      local.bossTimer = null;
+      render();
+    }
+  };
+
+  const addBossLine = () => {
+    const now = new Date();
+    const stamp = now.toISOString().replace('T', ' ').slice(0, 19);
+    const path = BOSS_PATHS[Math.floor(Math.random() * BOSS_PATHS.length)];
+    const method = BOSS_METHODS[Math.floor(Math.random() * BOSS_METHODS.length)];
+    const status = Math.random() < 0.9 ? 200 : Math.random() < 0.5 ? 204 : 502;
+    local.bossLines.push(`10.0.${Math.floor(Math.random() * 6)}.${Math.floor(Math.random() * 90) + 10} - - [${stamp}] "${method} ${path} HTTP/1.1" ${status} ${Math.floor(Math.random() * 4000)} ${Math.floor(Math.random() * 40) + 2}ms`);
+    if (local.bossLines.length > 60) local.bossLines.shift();
+    bossView.textContent = `$ tail -f /var/log/api-gateway/access.log\n${local.bossLines.join('\n')}`;
+    bossScreen.scrollTop = bossScreen.scrollHeight;
+  };
+
+  const onKey = async (event) => {
+    if (!local.visible) return;
+    if (event.key === 'Escape') {
+      const now = Date.now();
+      if (now - local.lastEsc < 550) { local.lastEsc = 0; toggleBoss(); event.preventDefault(); return; }
+      local.lastEsc = now;
+      if (!local.boss) {
+        local.held = null;
+        input.blur();
+        render();
+      }
+      return;
+    }
+    if (local.boss) return;
+    const typing = document.activeElement === input;
+    if (typing) {
+      if (event.key === 'Enter') {
+        const line = input.value;
+        input.value = '';
+        say(`$ ${line}`, 'dim');
+        await runCommand(line);
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      if (event.key.toLowerCase() === 'k' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); input.focus(); }
+      return;
+    }
+    const room = getRoom();
+    const tft = room?.tft;
+    const key = event.key.toLowerCase();
+    if (key === '`' || key === '/' || key === ':') { event.preventDefault(); input.focus(); return; }
+    if (key === 'tab') { event.preventDefault(); local.scout = !local.scout; render(); return; }
+    if (key === 'r') { event.preventDefault(); await readyToggle(); return; }
+    if (tft?.stage === 'init') {
+      if (/^[1-4]$/.test(key)) await act({ type: 'pick', slot: key });
+      return;
+    }
+    if (room?.phase !== 'tft' || tft?.stage !== 'plan') return;
+    if (/^[1-5]$/.test(key)) { await act({ type: 'buy', slot: key }); return; }
+    switch (key) {
+      case 'd': await act({ type: 'roll' }); return;
+      case 'f': await act({ type: 'xp' }); return;
+      case 'l': await act({ type: 'lock' }); return;
+      case 'e': await act({ type: 'sell', target: cellAt(local.cursor) }); return;
+      case 'i': local.selectedItem = (local.selectedItem + 1) % Math.max(1, tft.me.items.length); render(); return;
+      case 'c':
+        await act({ type: 'item', item: local.selectedItem + 1, target: cellAt(local.cursor) });
+        local.selectedItem = 0;
+        return;
+      case 'arrowup': local.cursor.row = Math.max(0, local.cursor.row - 1); break;
+      case 'arrowdown': local.cursor.row = Math.min(3, local.cursor.row + 1); break;
+      case 'arrowleft': local.cursor.col = Math.max(0, local.cursor.col - 1); break;
+      case 'arrowright': local.cursor.col = Math.min(4, local.cursor.col + 1); break;
+      case 'enter': case ' ': {
+        event.preventDefault();
+        const here = cellAt(local.cursor);
+        if (local.held == null) {
+          if (unitAt(here)) local.held = here;
+          else fail('empty cell');
+        } else {
+          const from = local.held;
+          local.held = null;
+          if (from !== here) await act({ type: 'move', from, to: here });
+        }
+        render();
+        return;
+      }
+      default: return;
+    }
+    local.cursor.col = Math.min(local.cursor.col, rowLength(local.cursor.row) - 1);
+    event.preventDefault();
+    render();
+  };
+
+  document.addEventListener('keydown', onKey);
+
+  // ---------- Rendering ----------
+  const traitLine = (traits) => (traits.length
+    ? traits.map((trait) => {
+      const next = trait.at.find((need) => need > trait.count) ?? trait.at.at(-1);
+      const label = `${trait.name} ${trait.count}/${next}`;
+      return trait.tier ? `<span class="ok">${esc(label)} ✔ ${esc(trait.text)}</span>` : `<span class="dim">${esc(label)}</span>`;
+    }).join('  ')
+    : '<span class="dim">(none)</span>');
+
+  const unitCell = (unit, set, selected, held) => {
+    const label = unit ? `${(set[unit.id]?.n ?? unit.id).slice(0, 8)} ${unit.star}${unit.items.length ? `+${unit.items.length}` : ''}` : '·';
+    const text = pad(label, CELL_WIDTH - 2).trimEnd().padEnd(CELL_WIDTH - 2);
+    const cls = [unit ? costClass(set[unit.id]?.c ?? 1) : 'dim', selected ? 'cur' : '', held ? 'held' : ''].filter(Boolean).join(' ');
+    return `<span class="${cls}">${esc(text)}</span>`;
+  };
+
+  const boardBlock = (player, set, interactive) => {
+    const lines = [];
+    const byPos = new Map(player.units.map((unit) => [unit.pos, unit]));
+    const cursorCell = interactive ? cellAt(local.cursor) : null;
+    for (const [rowIndex, row] of BOARD_ROWS.entries()) {
+      const cells = Array.from({ length: 5 }, (_, col) => {
+        const pos = `${row}${col + 1}`;
+        return `│${unitCell(byPos.get(pos), set, cursorCell === pos, local.held === pos && interactive)}`;
+      }).join('');
+      lines.push(`   ${rowIndex === 0 ? 'a' : 'b'}  ${cells}│`);
+    }
+    const bench = (start, count) => Array.from({ length: count }, (_, offset) => {
+      const pos = `z${start + offset}`;
+      return `│${unitCell(byPos.get(pos), set, cursorCell === pos, local.held === pos && interactive)}`;
+    }).join('');
+    lines.push(`  bench ${bench(1, 5)}│`);
+    lines.push(`        ${bench(6, 4)}│`);
+    return lines.join('\n');
+  };
+
+  const detailLine = (unit, set) => {
+    if (!unit) return '<span class="dim">  (empty cell)</span>';
+    const info = set[unit.id];
+    const items = unit.items.map((id) => getItemName(id)).join(', ') || 'no items';
+    return `  <span class="${costClass(info.c)}">${esc(info.n)} ${unit.star}</span> <span class="dim">${esc(info.t.join(' · '))} · ${esc(items)}</span>`;
+  };
+
+  const statusBlock = (tft, room) => {
+    const me = tft.me;
+    const opp = tft.opponent;
+    const left = tft.phaseEndsAt ? mmss(tft.phaseEndsAt - (Date.now() - local.receivedAt + tft.serverNow)) : '';
+    const streak = me.streak > 0 ? `W${me.streak}` : me.streak < 0 ? `L${-me.streak}` : '-';
+    const income = me.income ? ` <span class="dim">(+${me.income.base} +${me.income.interest}int +${me.income.streak}str)</span>` : '';
+    const head = tft.stage === 'plan'
+      ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  plan ${left}`
+      : tft.stage === 'combat' ? `stage=${tft.round} <span class="dim">${tft.roundType}</span>  running` : '';
+    return `<span class="prompt">$</span> gw status${' '.repeat(26)}${head}
+  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/70</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/70</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
+  };
+
+  const summaryLine = (tft) => {
+    const summary = tft.summary;
+    if (!summary) return '';
+    if (summary.type === 'pve') {
+      return summary.result === 'win'
+        ? `<span class="ok">✔ job ${summary.round} completed</span> <span class="dim">loot: ${summary.loot.map((id) => esc(getItemName(id))).join(', ') || '—'}</span>\n`
+        : `<span class="err">✘ job ${summary.round} failed</span> <span class="dim">no loot</span>\n`;
+    }
+    if (summary.result === 'draw') return `<span class="warn">≈ job ${summary.round} draw</span>\n`;
+    return summary.result === 'win'
+      ? `<span class="ok">✔ job ${summary.round} completed → remote.hp -${summary.opponentDamage}</span>\n`
+      : `<span class="err">✘ job ${summary.round} failed → local.hp -${summary.myDamage}</span>\n`;
+  };
+
+  const shopBlock = (tft) => {
+    const me = tft.me;
+    const set = tft.set;
+    const owned = (id) => me.units.filter((unit) => unit.id === id && unit.star === 1).length;
+    const lines = me.shop.map((id, index) => {
+      if (!id) return `  ${index + 1}  <span class="dim">— sold —</span>`;
+      const info = set[id];
+      const have = owned(id);
+      const hint = have >= 2 ? '  <span class="ok">← merge!</span>' : have === 1 ? `  <span class="warn">${have}/3</span>` : '';
+      const afford = me.gold >= info.c ? costClass(info.c) : 'dim';
+      return `  ${index + 1}  <span class="${afford}">${esc(pad(info.n, 13))}</span> $${info.c}  <span class="dim">${esc(info.t.join(' · '))}</span>${hint}`;
+    });
+    return `<span class="prompt">$</span> gw shop${' '.repeat(18)}<span class="dim">[D] roll -2  [F] xp -4  [L] lock${me.locked ? ' (locked)' : ''}</span>\n${lines.join('\n')}`;
+  };
+
+  const itemsLine = (tft) => {
+    const items = tft.me.items;
+    if (!items.length) return '  items  <span class="dim">(none)</span>';
+    return `  items  ${items.map((id, index) => `<span class="${index === local.selectedItem ? 'cur' : ''}">[${index + 1}] ${esc(getItemName(id))}</span>`).join('  ')}  <span class="dim">(I cycle · C equip)</span>`;
+  };
+
+  const logTime = (tft, t) => {
+    const startedLocal = Date.now() - (tft.combat.elapsedMs + (Date.now() - local.receivedAt));
+    return clock(startedLocal + t * 1000);
+  };
+
+  const combatBlock = (tft) => {
+    const combat = tft.combat;
+    const set = tft.set;
+    const elapsed = combat.elapsedMs + (Date.now() - local.receivedAt);
+    const span = Math.max(combat.duration, combat.events.at(-1)?.t ?? 1, 1);
+    const shown = combat.events.filter((event) => (event.t / span) * combat.playbackMs <= elapsed);
+    const mine = combat.mySide;
+    const tag = (side, name) => `${side === mine ? 'worker' : 'remote'}[${esc(name)}]`;
+    const lines = shown.map((event) => {
+      const stamp = `[${logTime(tft, event.t)}]`;
+      if (event.k === 'hit') return `${stamp} INFO  ${tag(event.s, event.a)} → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
+      if (event.k === 'skill') return `${stamp} INFO  ${tag(event.s, event.a)} <span class="gold">skill</span> → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
+      if (event.k === 'kill') return `${stamp} <span class="warn">WARN</span>  ${tag(1 - event.s, event.a)} terminated`;
+      const localPct = mine === 0 ? event.a : event.b;
+      const remotePct = mine === 0 ? event.b : event.a;
+      const localCount = mine === 0 ? event.c : event.d;
+      const remoteCount = mine === 0 ? event.d : event.c;
+      return `${stamp} <span class="dim">DEBUG load local=${localPct}% (${localCount}) remote=${remotePct}% (${remoteCount})</span>`;
+    });
+    const lineup = (side) => combat.lineup[side].map((unit) => esc(unit.name)).join(', ') || '—';
+    const header = `<span class="prompt">$</span> gw run job=${tft.round} ${tft.roundType === 'pve' ? 'target=workers' : 'target=remote'}\n  local : ${lineup(mine)}\n  remote: ${lineup(1 - mine)}`;
+    let footer = '';
+    if (elapsed >= combat.playbackMs) {
+      const winner = combat.winner;
+      footer = winner === null
+        ? '\n<span class="warn">≈ job finished: draw</span>'
+        : winner === mine
+          ? `\n<span class="ok">✔ job completed: local survivors=${combat.survivors[mine]}</span>`
+          : `\n<span class="err">✘ job failed: remote survivors=${combat.survivors[1 - mine]}</span>`;
+    }
+    return `${header}\n${lines.slice(-14).join('\n')}${footer}`;
+  };
+
+  const messagesBlock = () => (local.messages.length
+    ? `\n${local.messages.map((entry) => `<span class="${entry.tone}">${esc(entry.text)}</span>`).join('\n')}`
+    : '');
+
+  const chatBlock = (room) => {
+    const recent = (room.chatMessages ?? []).slice(-4);
+    if (!recent.length) return '';
+    return `\n<span class="dim"># comments</span>\n${recent.map((message) => `<span class="dim">[${clock(message.createdAt).slice(0, 5)}]</span> &lt;${esc(message.playerName)}&gt; ${esc(message.text)}`).join('\n')}`;
+  };
+
+  const lobbyBlock = (room) => {
+    const lines = room.players.map((player) => `  ${player.isSelf ? '→' : ' '} ${esc(pad(player.name, 20))} ${player.ready ? '<span class="ok">ready</span>' : '<span class="dim">waiting</span>'}  <span class="dim">score ${player.score}</span>`);
+    const hint = room.players.length < 2
+      ? `waiting for peer… share code <span class="gold">${esc(room.code)}</span>`
+      : 'press <span class="gold">R</span> or type <span class="gold">ready</span> to start';
+    return `<span class="prompt">$</span> gw session status ${esc(room.code)}\n${lines.join('\n')}\n\n  ${hint}`;
+  };
+
+  const initBlock = (tft) => {
+    const init = tft.init;
+    const left = mmss(tft.phaseEndsAt - (Date.now() - local.receivedAt + tft.serverNow));
+    const options = init?.options.map((option, index) => {
+      const info = tft.set[option.id];
+      return `  [${index + 1}] <span class="${costClass(info.c)}">${esc(pad(info.n, 12))}</span> $${info.c}  <span class="dim">${esc(info.t.join(' · '))}</span>  + ${esc(getItemName(option.item))}`;
+    }).join('\n') ?? '';
+    return `<span class="prompt">$</span> gw init --pick${' '.repeat(24)}${left}\n  ${init?.myTurn ? '<span class="ok">your pick</span> — press 1-' + (init.options.length) : `<span class="dim">waiting for ${esc(init?.pickerName ?? '')}…</span>`}\n${options}`;
+  };
+
+  const finishedBlock = (room) => {
+    const winner = room.players.find((player) => player.id === room.winnerId);
+    const self = room.players.find((player) => player.isSelf);
+    return `<span class="${winner?.isSelf ? 'ok' : 'err'}">session ${esc(room.code)} closed: ${esc(winner?.name ?? '?')} wins</span>\n  score ${room.players.map((player) => `${esc(player.name)} ${player.score}`).join(' – ')}\n\n  press <span class="gold">R</span> or type <span class="gold">rematch</span> for another session${self ? '' : ''}`;
+  };
+
+  const header = (room) => `<span class="dim">Last login: ${new Date().toDateString().slice(0, 15)} on ttys003   session ${esc(room.code)}</span>\n`;
+
+  function render() {
+    if (!local.visible || local.boss) return;
+    const room = getRoom();
+    if (!room) return;
+    const tft = room.tft;
+    let body;
+    if (room.phase === 'lobby') body = lobbyBlock(room);
+    else if (room.phase === 'finished') body = finishedBlock(room);
+    else if (!tft) body = '<span class="dim">loading…</span>';
+    else if (tft.stage === 'init') body = initBlock(tft);
+    else if (tft.stage === 'combat') body = `${statusBlock(tft, room)}\n\n${combatBlock(tft)}`;
+    else if (local.scout && tft.opponent) {
+      const opp = tft.opponent;
+      body = `<span class="prompt">$</span> gw remote inspect ${esc(opp.name)} <span class="dim">(read-only · Tab to close)</span>\n  hp: ${opp.hp}   lvl: ${opp.level}   streak: ${opp.streak}\n\n  board\n${boardBlock(opp, tft.set, false)}\n\n  traits  ${traitLine(opp.traits)}`;
+    } else {
+      const cursorUnit = unitAt(cellAt(local.cursor));
+      body = `${summaryLine(tft)}${statusBlock(tft, room)}\n\n  board${local.held ? `  <span class="warn">holding ${esc(local.held)} → Enter on target</span>` : ''}\n${boardBlock(tft.me, tft.set, true)}\n${detailLine(cursorUnit, tft.set)}\n  traits  ${traitLine(tft.me.traits)}\n${itemsLine(tft)}\n\n${shopBlock(tft)}`;
+    }
+    view.innerHTML = `${header(room)}${body}${messagesBlock()}${chatBlock(room)}`;
+  }
+
+  // ---------- Lifecycle ----------
+  function show() {
+    if (!local.visible) {
+      local.visible = true;
+      local.originalTitle = document.title;
+      local.originalFavicon = faviconLink.getAttribute('href');
+      document.title = FAKE_TITLE;
+      faviconLink.setAttribute('href', FAKE_FAVICON);
+      local.tick = setInterval(() => { if (!local.boss) render(); }, 500);
+    }
+    screen.classList.toggle('hidden', local.boss);
+  }
+
+  function hide() {
+    if (!local.visible) return;
+    local.visible = false;
+    local.boss = false;
+    clearInterval(local.tick);
+    clearInterval(local.bossTimer);
+    local.tick = null;
+    local.bossTimer = null;
+    screen.classList.add('hidden');
+    bossScreen.classList.add('hidden');
+    document.title = local.originalTitle;
+    if (local.originalFavicon) faviconLink.setAttribute('href', local.originalFavicon);
+    else faviconLink.removeAttribute('href');
+  }
+
+  function update() {
+    local.receivedAt = Date.now();
+    const tft = getRoom()?.tft;
+    if (tft?.stage === 'plan') {
+      const limit = Math.max(0, (tft.me?.items.length ?? 1) - 1);
+      local.selectedItem = Math.min(local.selectedItem, limit);
+      if (local.held && !unitAt(local.held)) local.held = null;
+    }
+    show();
+    render();
+  }
+
+  return { update, hide, render, say: (text, tone) => say(text, tone), isVisible: () => local.visible };
+}

@@ -12,6 +12,10 @@ import {
   createBattleData, recommendBuild, recommendRunes, runePage, simulateAram, simulateGame, validateBuild, validateRunes,
 } from './src/battle.js';
 import {
+  act as tftAct, beginRound as tftBeginRoundState, buildSet, createTft, finishCombat as tftFinishCombat, initPicker,
+  pickInit, publicPlayer as tftPublicPlayer, roundInfo as tftRoundInfo, startCombat as tftStartCombat, startInit,
+} from './src/tft.js';
+import {
   LANES, SERIES_WINS_NEEDED, applyDraftAction, createDraft, currentStep, defaultLanes, fearlessLocked,
   isDraftComplete, unavailableChampions, validateLanes,
 } from './src/draft.js';
@@ -22,7 +26,7 @@ const io = new Server(httpServer);
 const rooms = new Map();
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const timerDurations = new Set([0, 15, 30, 45, 60, 90, 120]);
-const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram']);
+const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram', 'tft']);
 const teamModes = new Set(['draft', 'aram']);
 const ARAM_REROLLS = 2;
 // Each game plays out in 7–10 real minutes: short stomps at 7, long games at 10. Tests can set a
@@ -37,6 +41,7 @@ function battleMinuteMs(gameMinutes, mode = 'draft') {
   return (realMinutes * 60000) / Math.max(1, gameMinutes);
 }
 let battleData = null;
+let tftSet = null;
 let champions = [];
 let championById = new Map();
 let championMetadataById = new Map();
@@ -346,7 +351,8 @@ function publicState(room, selfId) {
     }
   }
   if (teamModes.has(room.gameMode)) state.series = publicSeries(room, selfId);
-  if (room.phase === 'finished' && !teamModes.has(room.gameMode)) {
+  if (room.gameMode === 'tft' && room.tft) state.tft = publicTft(room, selfId);
+  if (room.phase === 'finished' && !teamModes.has(room.gameMode) && room.gameMode !== 'tft') {
     state.revealedTargets = room.gameMode === 'classic'
       ? [...room.players.entries()].map(([id, player]) => ({
         id,
@@ -378,6 +384,8 @@ function clearRoomExpiry(room) {
 function resetMatch(room) {
   clearTurnTimer(room);
   clearBattleTimer(room);
+  clearTftTimer(room);
+  room.tft = null;
   room.series = null;
   room.phase = 'lobby';
   room.pendingHintId = null;
@@ -688,6 +696,152 @@ async function getModeHint(championId, gameMode) {
   }
 
   throw new Error('Chế độ chơi không hợp lệ.');
+}
+
+// ---------- TFT 1v1 (disguised as a terminal on the client) ----------
+
+const TFT_INIT_MS = 15000;
+
+function clearTftTimer(room) {
+  if (room.tftTimer) clearTimeout(room.tftTimer);
+  room.tftTimer = null;
+}
+
+function tftSchedule(room, ms, callback) {
+  clearTftTimer(room);
+  room.tftTimer = setTimeout(() => {
+    if (!room.tft || room.phase !== 'tft' || rooms.get(room.code) !== room) return;
+    callback();
+    broadcastState(room);
+  }, ms);
+  room.tftTimer.unref?.();
+}
+
+function tftStart(room) {
+  const scoreIds = [...room.players.values()].map((player) => player.scoreId);
+  room.log = [];
+  room.tft = createTft(tftSet, scoreIds, () => randomInt(1_000_000_000) / 1_000_000_000);
+  room.tft.seed = `${room.code}:${Date.now()}`;
+  startInit(room.tft);
+  room.phase = 'tft';
+  room.winnerId = null;
+  for (const player of room.players.values()) player.ready = false;
+  room.tft.phaseEndsAt = Date.now() + TFT_INIT_MS;
+  tftSchedule(room, TFT_INIT_MS, () => tftAutoPick(room));
+}
+
+function tftAutoPick(room) {
+  const tft = room.tft;
+  if (tft.stage !== 'init') return;
+  const result = pickInit(tft, initPicker(tft), 0);
+  if (result.ok) tftAfterPick(room, result);
+}
+
+function tftAfterPick(room, result) {
+  const tft = room.tft;
+  if (result.done) {
+    tftBeginRound(room);
+    return;
+  }
+  tft.phaseEndsAt = Date.now() + TFT_INIT_MS;
+  tftSchedule(room, TFT_INIT_MS, () => tftAutoPick(room));
+}
+
+function tftBeginRound(room) {
+  const tft = room.tft;
+  const info = tftBeginRoundState(tft);
+  tft.phaseEndsAt = Date.now() + info.plan * 1000;
+  tftSchedule(room, info.plan * 1000, () => tftEndPlan(room));
+}
+
+function tftEndPlan(room) {
+  const tft = room.tft;
+  if (tft.stage !== 'plan') return;
+  const combat = tftStartCombat(tft, battleData);
+  combat.startedAt = Date.now();
+  tft.phaseEndsAt = combat.startedAt + combat.playbackMs + 2500;
+  tftSchedule(room, combat.playbackMs + 2500, () => tftEndCombat(room));
+  broadcastState(room);
+}
+
+function tftEndCombat(room) {
+  const tft = room.tft;
+  tft.lastSummary = tftFinishCombat(tft);
+  if (tft.stage === 'over') {
+    tftFinish(room);
+    return;
+  }
+  tftBeginRound(room);
+}
+
+function tftFinish(room) {
+  clearTftTimer(room);
+  const tft = room.tft;
+  const winnerScoreId = tft.over.winner;
+  const winnerId = socketIdForScoreId(room, winnerScoreId);
+  const winner = room.players.get(winnerId);
+  if (winner) {
+    try {
+      recordMatch(room, winner, 'TFT 1v1');
+    } catch (error) {
+      console.error(`Không lưu được điểm TFT trong phòng ${room.code}:`, error);
+    }
+    room.nextStarterScoreId = winnerScoreId;
+  }
+  room.phase = 'finished';
+  room.winnerId = winnerId;
+}
+
+function publicTft(room, selfId) {
+  const tft = room.tft;
+  const self = room.players.get(selfId);
+  const mySide = tft.scoreIds.indexOf(self?.scoreId);
+  const opponentScoreId = tft.scoreIds.find((scoreId) => scoreId !== self?.scoreId);
+  const info = tft.round >= 0 ? tftRoundInfo(tft.round) : null;
+  const summary = tft.lastSummary && {
+    round: tft.lastSummary.round,
+    type: tft.lastSummary.type,
+    result: tft.lastSummary.winner === null ? 'draw' : tft.lastSummary.winner === mySide ? 'win' : 'loss',
+    myDamage: tft.lastSummary.damage[self?.scoreId] ?? 0,
+    opponentDamage: tft.lastSummary.damage[opponentScoreId] ?? 0,
+    loot: tft.lastSummary.loot,
+  };
+  const state = {
+    stage: tft.stage,
+    round: info?.id ?? null,
+    roundType: info?.type ?? null,
+    roundNumber: tft.round + 1,
+    suddenDeath: Boolean(info?.suddenDeath),
+    phaseEndsAt: tft.phaseEndsAt,
+    serverNow: Date.now(),
+    set: Object.fromEntries(Object.values(tft.set.units).map((unit) => [unit.id, { n: unit.name, c: unit.cost, t: unit.traits }])),
+    me: self ? tftPublicPlayer(tft, self.scoreId, true) : null,
+    opponent: opponentScoreId ? { ...tftPublicPlayer(tft, opponentScoreId, false), name: playerNameForScoreId(room, opponentScoreId) } : null,
+    summary,
+    pool: tft.pool,
+  };
+  if (tft.stage === 'init' && tft.init) {
+    state.init = {
+      options: tft.init.options,
+      myTurn: initPicker(tft) === self?.scoreId,
+      pickerName: playerNameForScoreId(room, initPicker(tft)),
+    };
+  }
+  if (tft.stage === 'combat' && tft.combat) {
+    const { result, playbackMs, startedAt, lineup, boards } = tft.combat;
+    state.combat = {
+      elapsedMs: Date.now() - startedAt,
+      playbackMs,
+      mySide,
+      events: result.events,
+      duration: result.duration,
+      survivors: result.survivors,
+      winner: result.winner,
+      lineup,
+      boards,
+    };
+  }
+  return state;
 }
 
 // ---------- Team battle (BO5, Worlds draft, Hard Fearless) ----------
@@ -1045,6 +1199,8 @@ io.on('connection', (socket) => {
       expiryTimer: null,
       series: null,
       battleTimer: null,
+      tft: null,
+      tftTimer: null,
     };
     rooms.set(room.code, room);
     socket.data.roomCode = room.code;
@@ -1278,6 +1434,13 @@ io.on('connection', (socket) => {
     if (!room || !player || room.phase !== 'lobby') return sendError(ack, 'Phòng không ở trạng thái chờ.');
     if (room.starting) return sendError(ack, 'Đang chuẩn bị ván đấu. Hãy chờ một chút.');
     if (room.players.size !== 2) return sendError(ack, 'Đang chờ người chơi thứ hai.');
+    if (room.gameMode === 'tft') {
+      player.ready = !player.ready;
+      if ([...room.players.values()].every((candidate) => candidate.ready)) tftStart(room);
+      ack?.({ ok: true });
+      broadcastState(room);
+      return;
+    }
     if (teamModes.has(room.gameMode)) {
       player.ready = !player.ready;
       if ([...room.players.values()].every((candidate) => candidate.ready)) {
@@ -1469,6 +1632,28 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
+  socket.on('tft:act', (action, ack) => {
+    const room = rooms.get(socket.data.roomCode);
+    const player = room?.players.get(socket.id);
+    if (!room || !player || room.gameMode !== 'tft' || !room.tft || room.phase !== 'tft') return sendError(ack, 'Chưa có ván đang chạy.');
+    const tft = room.tft;
+    let result;
+    if (tft.stage === 'init') {
+      if (action?.type !== 'pick') return sendError(ack, 'Hãy chọn tướng khởi đầu trước.');
+      result = pickInit(tft, player.scoreId, Number(action.slot) - 1);
+      if (result.ok) tftAfterPick(room, result);
+    } else {
+      result = tftAct(tft, player.scoreId, action);
+      if (result.ok && action?.type === 'ready'
+        && tft.scoreIds.every((scoreId) => tft.players[scoreId].ready) && room.players.size === 2) {
+        tftEndPlan(room);
+      }
+    }
+    if (!result.ok) return sendError(ack, result.error);
+    ack?.({ ok: true, message: result.message, extra: result.extra });
+    broadcastState(room);
+  });
+
   socket.on('room:rematch', (_payload, ack) => {
     const room = rooms.get(socket.data.roomCode);
     if (!room || room.players.size !== 2) return sendError(ack, 'Cần có đủ hai người để chơi lại.');
@@ -1516,6 +1701,7 @@ async function loadChampions() {
     console.warn('Chưa có data/champion-balance.json, các tướng dùng sức mạnh gốc (chạy npm run balance để tạo).');
   }
   battleData = createBattleData(combat, { cosmetics, balance });
+  tftSet = buildSet(catalogue.champions, JSON.parse(await readFile(new URL('./data/tft-set.json', import.meta.url), 'utf8')), combat.items);
   if (championById.size !== champions.length || championMetadataById.size !== champions.length) {
     throw new Error('Tệp dữ liệu tướng có mã trùng lặp hoặc thiếu manh mối.');
   }
