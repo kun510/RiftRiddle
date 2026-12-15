@@ -578,28 +578,32 @@ export function startCombat(tft, data) {
     autoArrange(player);
     return boardUnits(player).map((unit) => fighterFrom(tft, data, player, unit, side, effects[side]));
   };
-  let sides;
-  let result;
   const seed = `${tft.seed ?? 'tft'}:${tft.round}`;
-  if (info.type === 'pve') {
-    // Monster jobs are always cleared: if the board still loses, the monsters are softened and the fight replayed.
-    for (const scale of [1, 0.7, 0.5, 0.35, 0.22, 0.12, 0.06, 0.02]) {
-      sides = [build(firstId, 0), monsterTeam(tft.round, pveIndexOf(tft.round), scale)];
-      result = simulateFight(sides, seed);
-      if (result.winner === 0) break;
-    }
-    if (result.winner !== 0) result = { ...result, winner: 0, survivors: [Math.max(1, result.survivors[0]), 0] };
-  } else {
-    sides = [build(firstId, 0), build(secondId, 1)];
-    result = simulateFight(sides, seed);
-  }
-  const lastEvent = result.events.at(-1)?.t ?? 5;
+  const lineupOf = (sides) => sides.map((side) => side.map((unit) => ({ name: unit.name, pos: unit.pos })));
   const boards = [firstId, secondId].map((scoreId) => boardUnits(tft.players[scoreId]).map((unit) => ({ id: unit.id, star: unit.star, pos: unit.pos })));
-  tft.combat = {
-    info, result, boards,
-    playbackMs: Math.round(Math.min(16000, Math.max(7000, (lastEvent / 2) * 1000))),
-    lineup: sides.map((side) => side.map((unit) => ({ name: unit.name, pos: unit.pos }))),
-  };
+  const durationOf = (fight) => Math.round(Math.min(16000, Math.max(7000, ((fight.events.at(-1)?.t ?? 5) / 2) * 1000)));
+  if (info.type === 'pve') {
+    // Each player fights their own monsters. A job is always cleared: if the board still loses, the monsters
+    // are softened and the fight replayed.
+    const pve = {};
+    for (const scoreId of tft.scoreIds) {
+      let sides;
+      let result;
+      for (const scale of [1, 0.7, 0.5, 0.35, 0.22, 0.12, 0.06, 0.02]) {
+        sides = [build(scoreId, 0), monsterTeam(tft.round, pveIndexOf(tft.round), scale)];
+        result = simulateFight(sides, `${seed}:${scoreId}`);
+        if (result.winner === 0) break;
+      }
+      if (result.winner !== 0) result = { ...result, winner: 0, survivors: [Math.max(1, result.survivors[0]), 0] };
+      pve[scoreId] = { result, lineup: lineupOf(sides) };
+    }
+    const playbackMs = Math.max(...tft.scoreIds.map((scoreId) => durationOf(pve[scoreId].result)));
+    tft.combat = { info, result: pve[firstId].result, pve, boards, playbackMs, lineup: pve[firstId].lineup };
+  } else {
+    const sides = [build(firstId, 0), build(secondId, 1)];
+    const result = simulateFight(sides, seed);
+    tft.combat = { info, result, boards, playbackMs: durationOf(result), lineup: lineupOf(sides) };
+  }
   return tft.combat;
 }
 

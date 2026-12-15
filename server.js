@@ -838,11 +838,14 @@ function publicTft(room, selfId) {
     };
   }
   if (tft.stage === 'combat' && tft.combat) {
-    const { result, playbackMs, startedAt, lineup, boards } = tft.combat;
+    const { playbackMs, startedAt, boards } = tft.combat;
+    // PvE: every player watches their own fight against the monsters, always from side 0.
+    const own = tft.combat.pve?.[self?.scoreId];
+    const { result, lineup } = own ?? tft.combat;
     state.combat = {
       elapsedMs: Date.now() - startedAt,
       playbackMs,
-      mySide,
+      mySide: own ? 0 : mySide,
       events: result.events,
       duration: result.duration,
       survivors: result.survivors,
