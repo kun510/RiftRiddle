@@ -202,19 +202,39 @@ test('pan adds an item slot once, emblem gives a trait and takes a slot', () => 
   assert.equal(unit.items.length, 4);
 });
 
-test('level cap is 9 and shovels (1-2 a game) add team size', () => {
+test('level cap is 9; a shovel is rare and its third row only opens while a champion holds it', () => {
   assert.equal(MAX_LEVEL, 9);
-  const counts = new Set();
-  for (let seed = 1; seed <= 30; seed += 1) counts.add(createTft(set, ['a', 'b'], seededRandom(seed)).shovelRounds.length);
-  assert.deepEqual([...counts].sort(), [1, 2]);
   const tft = newGame();
   const player = tft.players.a;
+  const id = set.ids.find((candidate) => set.units[candidate].cost === 1);
   player.level = 9;
-  assert.equal(boardCap(player), 9);
-  player.items.push('shovel', 'shovel', 'shovel');
-  assert.ok(act(tft, 'a', { type: 'item', item: 1 }).ok);
+  player.shop[0] = id;
+  player.gold = 50;
+  act(tft, 'a', { type: 'buy', slot: 1 });
+  const unit = player.units.find((candidate) => candidate.id === id);
+  assert.ok(!act(tft, 'a', { type: 'move', from: unit.pos, to: 'c3' }).ok, 'row c is closed without a shovel');
+  player.items.push('shovel');
+  assert.equal(boardCap(player), 9, 'a shovel in the bag does nothing');
+  assert.ok(act(tft, 'a', { type: 'item', item: player.items.length, target: unit.pos }).ok);
   assert.equal(boardCap(player), 10);
-  assert.ok(act(tft, 'a', { type: 'item', item: 1 }).ok);
-  assert.equal(boardCap(player), 10, 'the board has 10 cells');
-  assert.ok(!act(tft, 'a', { type: 'item', item: 1 }).ok, 'at most 2 shovels');
+  assert.ok(act(tft, 'a', { type: 'move', from: unit.pos, to: 'c3' }).ok, 'row c opens');
+  assert.ok(act(tft, 'a', { type: 'strip', target: 'c3' }).ok);
+  assert.equal(boardCap(player), 9, 'taking it off removes the slot');
+  assert.ok(!['c3'].includes(unit.pos), 'the champion left the closed row');
+  // drops are rare: well under 15% of loot, and never more than two per player
+  let shovels = 0;
+  let total = 0;
+  for (let seed = 1; seed <= 400; seed += 1) {
+    const game = newGame(seed);
+    const bag = game.players.a;
+    for (let drop = 0; drop < 3; drop += 1) {
+      game.rand = seededRandom(`${seed}:${drop}`);
+      startCombat(game, data);
+      finishCombat({ ...game, combat: { ...game.combat, info: { type: 'pve', loot: 1 }, result: { winner: 0 } } });
+      total += 1;
+    }
+    shovels += bag.items.filter((item) => item === 'shovel').length;
+    assert.ok(bag.items.filter((item) => item === 'shovel').length <= 2);
+  }
+  assert.ok(shovels / total < 0.15, `shovel rate ${shovels / total}`);
 });

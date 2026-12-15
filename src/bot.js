@@ -112,7 +112,7 @@ const rowOf = (set, id) => {
   const traits = set.units[id].traits;
   return traits.includes('Tank') || traits.includes('Fighter') || traits.includes('Assassin') ? 'a' : 'b';
 };
-const ROW_ORDER = { a: ['a3', 'a2', 'a4', 'a1', 'a5'], b: ['b3', 'b2', 'b4', 'b1', 'b5'] };
+const ROW_ORDER = { a: ['a3', 'a2', 'a4', 'a1', 'a5'], b: ['b3', 'b2', 'b4', 'b1', 'b5', 'c3', 'c2', 'c4', 'c1', 'c5'] };
 
 // Returns the next action for the plan phase, or null when the bot is done (it then readies up).
 export function chooseTftAction(tft, scoreId, level, rand, memo) {
@@ -132,13 +132,14 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   const gearIndex = player.items.findIndex((item) => !isSpecialItem(item)) + 1;
   const dupIndex = player.items.indexOf('dup') + 1;
   const shovelIndex = player.items.indexOf('shovel') + 1;
-  if (shovelIndex) return { type: 'item', item: shovelIndex };
+  const shovelHost = () => player.units.find((unit) => unit.items.length < itemSlots(unit));
   const copyBest = () => {
     const best = [...player.units].sort((first, second) => cost(second.id) * second.star - cost(first.id) * first.star)[0];
     return best ? { type: 'item', item: dupIndex, target: best.pos } : null;
   };
 
   if (level === 'easy') {
+    if (shovelIndex && shovelHost()) return { type: 'item', item: shovelIndex, target: shovelHost().pos };
     if (dupIndex && hasSpace && rand() < 0.5) return copyBest();
     if (gearIndex && rand() < 0.35) {
       const open = player.units.filter((unit) => unit.items.length < itemSlots(unit));
@@ -151,6 +152,7 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   }
 
   // equip every item on the units that matter most
+  if (shovelIndex && shovelHost()) return { type: 'item', item: shovelIndex, target: shovelHost().pos };
   if (dupIndex && hasSpace) return copyBest();
   const panIndex = player.items.indexOf('pan') + 1;
   if (panIndex) {
@@ -180,7 +182,7 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
     // line units up: tanks and fighters in front, damage dealers behind
     for (const unit of board) {
       const want = rowOf(set, unit.id);
-      if (unit.pos[0] === want) continue;
+      if (unit.pos[0] === want || (want === 'b' && unit.pos[0] === 'c')) continue;
       const cell = ROW_ORDER[want].find((candidate) => !taken.has(candidate));
       if (cell) return { type: 'move', from: unit.pos, to: cell };
     }

@@ -1,7 +1,7 @@
 // Terminal-styled client for the TFT 1v1 mode. To a passer-by it looks like a shell session running
 // a deploy tool: no images, no sounds, keyboard driven, and `Esc Esc` swaps in a fake `tail -f` log.
 const CELL_WIDTH = 13;
-const BOARD_ROWS = ['a', 'b'];
+const BOARD_ROWS = ['a', 'b', 'c'];
 const FAKE_TITLE = 'zsh — ~/projects/api-gateway';
 const FAKE_FAVICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="5" fill="#1b1f23"/><path d="M7 9l7 7-7 7" stroke="#3fb950" stroke-width="3" fill="none"/><path d="M17 23h9" stroke="#c9d1d9" stroke-width="3"/></svg>')}`;
 
@@ -22,7 +22,7 @@ const BOSS_METHODS = ['GET', 'GET', 'GET', 'POST', 'PUT'];
 export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseItemName, onLeave, sendChat }) {
   const getItemName = (id) => {
     if (id === 'dup') return 'Nhân bản tướng';
-    if (id === 'shovel') return 'Xẻng (+1 đội hình)';
+    if (id === 'shovel') return 'Xẻng (+1 đội hình, mở hàng c)';
     if (id === 'pan') return 'Chảo (+1 ô đồ)';
     if (String(id).startsWith('emb:')) return `Ấn ${String(id).slice(4)}`;
     return baseItemName(id);
@@ -64,8 +64,9 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
   const fail = (text) => say(text, 'err');
 
   // ---------- Cursor / board helpers ----------
-  const cellAt = ({ row, col }) => (row < 2 ? `${BOARD_ROWS[row]}${col + 1}` : `z${(row - 2) * 5 + col + 1}`);
-  const rowLength = (row) => (row === 3 ? 4 : 5);
+  const boardRows = () => getRoom()?.tft?.me?.rows ?? 2;
+  const cellAt = ({ row, col }) => (row < boardRows() ? `${BOARD_ROWS[row]}${col + 1}` : `z${(row - boardRows()) * 5 + col + 1}`);
+  const rowLength = (row) => (row === boardRows() + 1 ? 4 : 5);
   const unitAt = (pos) => getRoom()?.tft?.me?.units.find((unit) => unit.pos === pos) ?? null;
 
   const send = (action) => new Promise((resolve) => {
@@ -240,7 +241,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
         local.selectedItem = 0;
         return;
       case 'arrowup': local.cursor.row = Math.max(0, local.cursor.row - 1); break;
-      case 'arrowdown': local.cursor.row = Math.min(3, local.cursor.row + 1); break;
+      case 'arrowdown': local.cursor.row = Math.min(boardRows() + 1, local.cursor.row + 1); break;
       case 'arrowleft': local.cursor.col = Math.max(0, local.cursor.col - 1); break;
       case 'arrowright': local.cursor.col = Math.min(4, local.cursor.col + 1); break;
       case 'enter': case ' ': {
@@ -286,12 +287,12 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     const lines = [];
     const byPos = new Map(player.units.map((unit) => [unit.pos, unit]));
     const cursorCell = interactive ? cellAt(local.cursor) : null;
-    for (const [rowIndex, row] of BOARD_ROWS.entries()) {
+    for (const row of BOARD_ROWS.slice(0, player.rows ?? 2)) {
       const cells = Array.from({ length: 5 }, (_, col) => {
         const pos = `${row}${col + 1}`;
         return `│${unitCell(byPos.get(pos), set, cursorCell === pos, local.held === pos && interactive)}`;
       }).join('');
-      lines.push(`   ${rowIndex === 0 ? 'a' : 'b'}  ${cells}│`);
+      lines.push(`   ${row}  ${cells}│`);
     }
     const bench = (start, count) => Array.from({ length: count }, (_, offset) => {
       const pos = `z${start + offset}`;
@@ -502,6 +503,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     local.receivedAt = Date.now();
     const tft = getRoom()?.tft;
     if (tft?.stage === 'plan') {
+      local.cursor.row = Math.min(local.cursor.row, boardRows() + 1);
+      local.cursor.col = Math.min(local.cursor.col, rowLength(local.cursor.row) - 1);
       const limit = Math.max(0, (tft.me?.items.length ?? 1) - 1);
       local.selectedItem = Math.min(local.selectedItem, limit);
       if (local.held && !unitAt(local.held)) local.held = null;
