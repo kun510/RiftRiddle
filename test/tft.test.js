@@ -156,3 +156,26 @@ test('duplicator copies a champion, strip returns items, gold is generous', () =
   assert.equal(player.items.length, before + 1);
   assert.ok(!act(tft, 'a', { type: 'strip', target: unit.pos }).ok);
 });
+
+test('TFT Rich: 100 gold start, at least 20 gold a round, fights cost 1-5 hp', () => {
+  const tft = createTft(set, ['a', 'b'], seededRandom(3), { rich: true });
+  tft.seed = 'rich';
+  startInit(tft);
+  pickInit(tft, tft.init.order[0], 0);
+  pickInit(tft, tft.init.order[1], 0);
+  assert.equal(tft.players.a.gold, 100);
+  for (let round = 0; round < 14 && tft.stage !== 'over'; round += 1) {
+    const before = tft.players.a.gold;
+    beginRound(tft);
+    if (round > 0) assert.ok(tft.players.a.gold - before >= 20, 'income is at least 20');
+    const hp = tft.players.a.hp + tft.players.b.hp;
+    autoArrange(tft.players.a);
+    autoArrange(tft.players.b);
+    startCombat(tft, data);
+    const summary = finishCombat(tft);
+    if (summary.type === 'pvp' && summary.winner !== null) {
+      const lost = hp - (tft.players.a.hp + tft.players.b.hp);
+      assert.ok(lost >= 1 && lost <= 5, `lost ${lost} hp`);
+    }
+  }
+});

@@ -30,7 +30,8 @@ const io = new Server(httpServer);
 const rooms = new Map();
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const timerDurations = new Set([0, 15, 30, 45, 60, 90, 120]);
-const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram', 'tft']);
+const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram', 'tft', 'tftrich']);
+const isTftMode = (mode) => mode === 'tft' || mode === 'tftrich';
 const teamModes = new Set(['draft', 'aram']);
 const ARAM_REROLLS = 2;
 // Each game plays out in 7–10 real minutes: short stomps at 7, long games at 10. Tests can set a
@@ -356,8 +357,8 @@ function publicState(room, selfId) {
     }
   }
   if (teamModes.has(room.gameMode)) state.series = publicSeries(room, selfId);
-  if (room.gameMode === 'tft' && room.tft) state.tft = publicTft(room, selfId);
-  if (room.phase === 'finished' && !teamModes.has(room.gameMode) && room.gameMode !== 'tft') {
+  if (isTftMode(room.gameMode) && room.tft) state.tft = publicTft(room, selfId);
+  if (room.phase === 'finished' && !teamModes.has(room.gameMode) && !isTftMode(room.gameMode)) {
     state.revealedTargets = room.gameMode === 'classic'
       ? [...room.players.entries()].map(([id, player]) => ({
         id,
@@ -730,7 +731,7 @@ function tftSchedule(room, ms, callback) {
 function tftStart(room) {
   const scoreIds = [...room.players.values()].map((player) => player.scoreId);
   room.log = [];
-  room.tft = createTft(tftSet, scoreIds, () => randomInt(1_000_000_000) / 1_000_000_000);
+  room.tft = createTft(tftSet, scoreIds, () => randomInt(1_000_000_000) / 1_000_000_000, { rich: room.gameMode === 'tftrich' });
   room.tft.seed = `${room.code}:${Date.now()}`;
   startInit(room.tft);
   room.phase = 'tft';
@@ -811,10 +812,10 @@ function publicTft(room, selfId) {
   const summary = tft.lastSummary && {
     round: tft.lastSummary.round,
     type: tft.lastSummary.type,
-    result: tft.lastSummary.winner === null ? 'draw' : tft.lastSummary.winner === mySide ? 'win' : 'loss',
+    result: tft.lastSummary.winner === null ? 'draw' : tft.lastSummary.type === 'pve' || tft.lastSummary.winner === mySide ? 'win' : 'loss',
     myDamage: tft.lastSummary.damage[self?.scoreId] ?? 0,
     opponentDamage: tft.lastSummary.damage[opponentScoreId] ?? 0,
-    loot: tft.lastSummary.loot,
+    loot: tft.lastSummary.lootBy?.[self?.scoreId] ?? [],
   };
   const state = {
     stage: tft.stage,
@@ -1449,7 +1450,7 @@ const registerSocket = (socket) => {
     if (!room || !player || room.phase !== 'lobby') return sendError(ack, 'Phòng không ở trạng thái chờ.');
     if (room.starting) return sendError(ack, 'Đang chuẩn bị ván đấu. Hãy chờ một chút.');
     if (room.players.size !== 2) return sendError(ack, 'Đang chờ người chơi thứ hai.');
-    if (room.gameMode === 'tft') {
+    if (isTftMode(room.gameMode)) {
       player.ready = !player.ready;
       if ([...room.players.values()].every((candidate) => candidate.ready)) tftStart(room);
       ack?.({ ok: true });
@@ -1650,7 +1651,7 @@ const registerSocket = (socket) => {
   socket.on('tft:act', (action, ack) => {
     const room = rooms.get(socket.data.roomCode);
     const player = room?.players.get(socket.id);
-    if (!room || !player || room.gameMode !== 'tft' || !room.tft || room.phase !== 'tft') return sendError(ack, 'Chưa có ván đang chạy.');
+    if (!room || !player || !isTftMode(room.gameMode) || !room.tft || room.phase !== 'tft') return sendError(ack, 'Chưa có ván đang chạy.');
     const tft = room.tft;
     let result;
     if (tft.stage === 'init') {

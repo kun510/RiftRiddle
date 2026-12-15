@@ -24,6 +24,8 @@ export const SHOP_ODDS = {
 // XP needed to leave a level.
 export const XP_TO_NEXT = { 2: 2, 3: 6, 4: 10, 5: 16, 6: 24, 7: 32 };
 export const START_GOLD = 10;
+// TFT Rich: 100 starting gold, at least 20 gold every round, and fights only cost 1-5 health (35 hp pool).
+export const RICH = { startGold: 100, minIncome: 20, maxHp: 35, minDamage: 1, maxDamage: 5 };
 export const DUPLICATOR = 'dup'; // special loot: copies a champion
 export const ROWS = ['a', 'b']; // a = front line, b = back line
 export const COLUMNS = 5;
@@ -99,16 +101,17 @@ const pickOne = (list, rand) => list[Math.floor(rand() * list.length)];
 
 // ---------- State ----------
 
-export function createTft(set, scoreIds, rand = Math.random) {
+export function createTft(set, scoreIds, rand = Math.random, options = {}) {
+  const rich = Boolean(options.rich);
   const pool = Object.fromEntries(set.ids.map((id) => [id, POOL_COPIES[set.units[id].cost]]));
   const players = {};
   for (const scoreId of scoreIds) {
     players[scoreId] = {
-      hp: MAX_HP, gold: START_GOLD, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
+      hp: rich ? RICH.maxHp : MAX_HP, maxHp: rich ? RICH.maxHp : MAX_HP, gold: rich ? RICH.startGold : START_GOLD, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
       streak: 0, ready: false, nextUid: 1, last: null,
     };
   }
-  return { set, pool, players, scoreIds: [...scoreIds], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
+  return { set, pool, players, rich, scoreIds: [...scoreIds], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
 }
 
 export const roundInfo = (round) => SCHEDULE[round] ?? { id: `5-${round - SCHEDULE.length + 1}`, type: 'pvp', plan: 20, suddenDeath: round - SCHEDULE.length + 1 };
@@ -164,8 +167,8 @@ function freeCell(player, preferred) {
 
 // ---------- Rounds ----------
 
-export function incomeFor(player, info) {
-  const base = info.id.startsWith('1-') ? 5 : 8;
+export function incomeFor(player, info, rich = false) {
+  const base = rich ? RICH.minIncome : info.id.startsWith('1-') ? 5 : 8;
   const interest = Math.min(3, Math.floor(player.gold / 10));
   const run = Math.abs(player.streak);
   const streak = run >= 5 ? 3 : run >= 4 ? 2 : run >= 2 ? 1 : 0;
@@ -181,7 +184,7 @@ export function beginRound(tft) {
     const player = tft.players[scoreId];
     player.ready = false;
     if (tft.round > 0) {
-      const income = incomeFor(player, info);
+      const income = incomeFor(player, info, tft.rich);
       player.gold += income.total;
       player.income = income;
       addXp(player, AUTO_XP);
@@ -614,7 +617,7 @@ const lootDrop = (tft) => (tft.rand() < DUPLICATOR_CHANCE ? DUPLICATOR : pickOne
 export function finishCombat(tft) {
   const { info, result } = tft.combat;
   const [firstId, secondId] = tft.scoreIds;
-  const summary = { round: info.id, type: info.type, winner: result.winner, damage: {}, loot: [] };
+  const summary = { round: info.id, type: info.type, winner: result.winner, damage: {}, loot: [], lootBy: {} };
   const first = tft.players[firstId];
   const second = tft.players[secondId];
   if (info.type === 'pve') {
@@ -623,8 +626,13 @@ export function finishCombat(tft) {
         const item = lootDrop(tft);
         first.items.push(item);
         summary.loot.push(item);
+        (summary.lootBy[firstId] ??= []).push(item);
       }
-      for (let count = 0; count < (info.loot ?? 1); count += 1) second.items.push(lootDrop(tft));
+      for (let count = 0; count < (info.loot ?? 1); count += 1) {
+        const item = lootDrop(tft);
+        second.items.push(item);
+        (summary.lootBy[secondId] ??= []).push(item);
+      }
     }
     // PvE never costs health.
   } else if (result.winner === null) {
@@ -636,7 +644,8 @@ export function finishCombat(tft) {
     const loserId = tft.scoreIds[1 - result.winner];
     const stage = Number(info.id[0]);
     const base = info.suddenDeath ? 5 + info.suddenDeath * 3 : stage === 2 ? 2 : stage === 3 ? 3 : 5;
-    const damage = base + result.survivors[result.winner];
+    let damage = base + result.survivors[result.winner];
+    if (tft.rich) damage = Math.min(RICH.maxDamage, Math.max(RICH.minDamage, Math.ceil(result.survivors[result.winner] / 2)));
     loser.hp = Math.max(0, loser.hp - damage);
     summary.damage[loserId] = damage;
     winnerPlayer.streak = winnerPlayer.streak > 0 ? winnerPlayer.streak + 1 : 1;
@@ -656,7 +665,7 @@ export function finishCombat(tft) {
 export function publicPlayer(tft, scoreId, full) {
   const player = tft.players[scoreId];
   const base = {
-    hp: player.hp, level: player.level, streak: player.streak, ready: player.ready,
+    hp: player.hp, maxHp: player.maxHp, level: player.level, streak: player.streak, ready: player.ready,
     units: player.units.map((unit) => ({ uid: unit.uid, id: unit.id, star: unit.star, items: unit.items, pos: unit.pos })),
     traits: activeTraits(tft, player),
   };

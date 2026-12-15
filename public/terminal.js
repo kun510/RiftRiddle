@@ -45,6 +45,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     bossLines: [],
     bossTimer: null,
     tick: null,
+    pending: 0,
+    chain: Promise.resolve(),
   };
 
   // ---------- Messages ----------
@@ -60,8 +62,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
   const rowLength = (row) => (row === 3 ? 4 : 5);
   const unitAt = (pos) => getRoom()?.tft?.me?.units.find((unit) => unit.pos === pos) ?? null;
 
-  const act = (action) => new Promise((resolve) => {
-    socket.timeout(5000).emit('tft:act', action, (error, response) => {
+  const send = (action) => new Promise((resolve) => {
+    socket.timeout(8000).emit('tft:act', action, (error, response) => {
       if (error) { fail('timeout: no response from server'); resolve(null); return; }
       if (!response?.ok) { fail(response?.error ?? 'error'); resolve(null); return; }
       if (response.room) applyRoom(response.room);
@@ -70,6 +72,15 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
       resolve(response);
     });
   });
+
+  // Actions go out one at a time and in order, so a slow reply can never be overtaken by (or merged with) the next key press.
+  const act = (action) => {
+    local.pending += 1;
+    render();
+    const run = local.chain.then(() => send(action));
+    local.chain = run.catch(() => null).then(() => { local.pending -= 1; render(); });
+    return run;
+  };
 
   // ---------- Commands ----------
   const copyCode = async () => {
@@ -197,7 +208,10 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     }
     const room = getRoom();
     const tft = room?.tft;
-    const key = event.key.toLowerCase();
+    // IME layouts (Unikey/Telex...) can report 'Process' or 'Dead' instead of the letter: fall back to the physical key.
+    const odd = ['Process', 'Dead', 'Unidentified'].includes(event.key);
+    const key = (odd ? event.code.replace(/^Key|^Digit|^Numpad/, '') : event.key).toLowerCase();
+    if (event.repeat && !key.startsWith('arrow')) return;
     if (key === '`' || key === '/' || key === ':') { event.preventDefault(); input.focus(); return; }
     if (key === 'tab') { event.preventDefault(); local.detail = !local.detail; render(); return; }
     if (key === 'r') { event.preventDefault(); await readyToggle(); return; }
@@ -299,7 +313,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
       ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  ready: you ${me.ready ? '<span class="ok">✔</span>' : '✘'}  remote ${opp.ready ? '<span class="ok">✔</span>' : '✘'}`
       : tft.stage === 'combat' ? `stage=${tft.round} <span class="dim">${tft.roundType}</span>  running` : '';
     return `<span class="prompt">$</span> gw status${' '.repeat(26)}${head}
-  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/70</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/70</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
+  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/${me.maxHp ?? 70}</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/${opp.maxHp ?? 70}</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
   };
 
   const summaryLine = (tft) => {
@@ -429,7 +443,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     return `<span class="${winner?.isSelf ? 'ok' : 'err'}">session ${esc(room.code)} closed: ${esc(winner?.name ?? '?')} wins</span>\n  score ${room.players.map((player) => `${esc(player.name)} ${player.score}`).join(' – ')}\n\n  press <span class="gold">R</span> or type <span class="gold">rematch</span> for another session${self ? '' : ''}`;
   };
 
-  const header = (room) => `<span class="dim">Last login: ${new Date().toDateString().slice(0, 15)} on ttys003   session ${esc(room.code)}</span>\n`;
+  const header = (room) => `<span class="dim">Last login: ${new Date().toDateString().slice(0, 15)} on ttys003   session ${esc(room.code)}</span>${local.pending ? ' <span class="warn">⏳ …</span>' : ''}\n`;
 
   function render() {
     if (!local.visible || local.boss) return;

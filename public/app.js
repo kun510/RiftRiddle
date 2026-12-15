@@ -19,6 +19,7 @@ const gameModeLabels = {
   draft: 'Đấu đội BO5',
   aram: 'ARAM BO5',
   tft: 'Terminal',
+  tftrich: 'Terminal Rich',
 };
 const clueStatusIndicators = {
   correct: ['✓', 'Đúng'],
@@ -239,7 +240,7 @@ socket.on('room:chat-message', (message) => {
   roomState.chatMessages ??= [];
   if (roomState.chatMessages.some((existing) => existing.id === message.id)) return;
   roomState.chatMessages.push(message);
-  if (roomState.gameMode === 'tft') {
+  if ((roomState.gameMode === 'tft' || roomState.gameMode === 'tftrich')) {
     terminal.render();
     return;
   }
@@ -541,7 +542,7 @@ let privateNoteScope = '';
 function renderRoom() {
   if (!roomState) return;
   clearInterval(timerInterval);
-  if (roomState.gameMode === 'tft') {
+  if ((roomState.gameMode === 'tft' || roomState.gameMode === 'tftrich')) {
     homeScreen.classList.add('hidden');
     roomScreen.classList.add('hidden');
     terminal.update();
