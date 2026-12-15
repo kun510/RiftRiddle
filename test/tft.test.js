@@ -58,7 +58,7 @@ test('economy: buying needs gold, rolling costs 2 and interest grows income', ()
   tft.stage = 'combat';
   tft.round += 1;
   beginRound(tft);
-  assert.equal(player.gold, before + 3 + 3); // stage-1 base income + max interest
+  assert.equal(player.gold, before + 5 + 3); // stage-1 base income + max interest
 });
 
 test('board size is capped by level and swaps are allowed', () => {
@@ -110,4 +110,49 @@ test('trait tiers activate by distinct champions on the board', () => {
   const trait = activeTraits(tft, player).find((entry) => entry.name === 'Demacia');
   assert.equal(trait.count, 2);
   assert.equal(trait.tier, 1);
+});
+
+test('PvE jobs are always won and always drop loot, even with an empty-ish board', () => {
+  for (let seed = 1; seed <= 12; seed += 1) {
+    const tft = newGame(seed);
+    for (let round = 0; round < 9 && tft.stage !== 'over'; round += 1) {
+      if (round) beginRound(tft);
+      const before = tft.players.a.items.length;
+      autoArrange(tft.players.a);
+      autoArrange(tft.players.b);
+      startCombat(tft, data);
+      const summary = finishCombat(tft);
+      if (summary.type === 'pve') {
+        assert.equal(summary.winner, 0, `seed ${seed} round ${summary.round}`);
+        assert.ok(tft.players.a.items.length > before, 'loot dropped');
+      }
+    }
+  }
+});
+
+test('duplicator copies a champion, strip returns items, gold is generous', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  assert.ok(player.gold >= 10);
+  const id = set.ids.find((candidate) => set.units[candidate].cost === 1);
+  player.shop[0] = id;
+  player.gold = 50;
+  act(tft, 'a', { type: 'buy', slot: 1 });
+  const unit = player.units.find((candidate) => candidate.id === id);
+  const poolBefore = tft.pool[id];
+  player.items.push('dup');
+  const copied = act(tft, 'a', { type: 'item', item: player.items.length, target: unit.pos });
+  assert.ok(copied.ok, copied.error);
+  assert.equal(player.units.filter((candidate) => candidate.id === id).length, 2);
+  assert.equal(tft.pool[id], poolBefore - 1);
+  assert.ok(!player.items.includes('dup'));
+  const loot = set.loot[0];
+  player.items.push(loot);
+  act(tft, 'a', { type: 'item', item: player.items.length, target: unit.pos });
+  assert.deepEqual(unit.items, [loot]);
+  const before = player.items.length;
+  assert.ok(act(tft, 'a', { type: 'strip', target: unit.pos }).ok);
+  assert.equal(unit.items.length, 0);
+  assert.equal(player.items.length, before + 1);
+  assert.ok(!act(tft, 'a', { type: 'strip', target: unit.pos }).ok);
 });

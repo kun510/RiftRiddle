@@ -376,9 +376,9 @@ h1 em { color: var(--accent-bright); font-style: normal; }
 .guess-dock .dock-input { padding: 17px 20px; border: 0; border-radius: 14px 14px 0 0; background: transparent; font-size: 15px; box-shadow: none; }
 .guess-dock .dock-input:focus { box-shadow: none; }
 .guess-dock .dock-bar { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-top: 1px solid #263039; }
-.guess-dock .dock-hint { margin-right: auto; color: #62717d; font-size: 11px; }
-.guess-dock .hint-button { margin: 0; padding: 7px 12px; border-radius: 99px; font-size: 11px; }
-.guess-dock .dock-send { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #e5484d; color: #fff; font-size: 18px; font-weight: 700; cursor: pointer; }
+.guess-dock .dock-hint { margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #62717d; font-size: 11px; }
+.guess-dock .hint-button, .guess-dock .button { flex: none; min-width: 0; min-height: 0; margin: 0; padding: 8px 14px; border-radius: 99px; font-size: 11px; line-height: 1.2; white-space: nowrap; }
+.guess-dock .dock-send { flex: none; padding: 0; line-height: 1; display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #e5484d; color: #fff; font-size: 18px; font-weight: 700; cursor: pointer; }
 .guess-dock .dock-send:disabled { background: #5a2a2e; color: #a58b8d; cursor: not-allowed; }
 .guess-dock .champion-suggestions { top: auto; bottom: calc(100% + 8px); max-height: min(310px, 45vh); }
 .dock-spacer { height: 120px; }

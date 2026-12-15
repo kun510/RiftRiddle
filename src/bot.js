@@ -129,10 +129,18 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   const shop = player.shop.map((id, index) => ({ id, slot: index + 1 })).filter((entry) => entry.id);
   const cost = (id) => set.units[id].cost;
 
+  const gearIndex = player.items.findIndex((item) => item !== 'dup') + 1;
+  const dupIndex = player.items.indexOf('dup') + 1;
+  const copyBest = () => {
+    const best = [...player.units].sort((first, second) => cost(second.id) * second.star - cost(first.id) * first.star)[0];
+    return best ? { type: 'item', item: dupIndex, target: best.pos } : null;
+  };
+
   if (level === 'easy') {
-    if (player.items.length && rand() < 0.35) {
+    if (dupIndex && hasSpace && rand() < 0.5) return copyBest();
+    if (gearIndex && rand() < 0.35) {
       const open = player.units.filter((unit) => unit.items.length < 3);
-      if (open.length) return { type: 'item', item: 1, target: pickOne(open, rand).pos };
+      if (open.length) return { type: 'item', item: gearIndex, target: pickOne(open, rand).pos };
     }
     const affordable = shop.filter((entry) => cost(entry.id) <= player.gold);
     if (affordable.length && hasSpace && rand() < 0.7) return { type: 'buy', slot: pickOne(affordable, rand).slot };
@@ -141,11 +149,12 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   }
 
   // equip every item on the units that matter most
-  if (player.items.length) {
+  if (dupIndex && hasSpace) return copyBest();
+  if (gearIndex) {
     const open = player.units.filter((unit) => unit.items.length < 3)
       .sort((first, second) => (CELLS.includes(second.pos) ? 1 : 0) - (CELLS.includes(first.pos) ? 1 : 0)
         || cost(second.id) - cost(first.id) || first.items.length - second.items.length);
-    if (open.length) return { type: 'item', item: 1, target: open[0].pos };
+    if (open.length) return { type: 'item', item: gearIndex, target: open[0].pos };
   }
   // fill the board from the bench, front/back by role
   if (boardSlots > 0 && bench.length) {

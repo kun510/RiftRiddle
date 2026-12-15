@@ -19,7 +19,8 @@ const costClass = (cost) => `c${cost}`;
 const BOSS_PATHS = ['/v1/orders', '/v1/users/me', '/v1/auth/refresh', '/healthz', '/v2/invoices', '/v1/catalog?page=3', '/v1/payments/webhook', '/metrics'];
 const BOSS_METHODS = ['GET', 'GET', 'GET', 'POST', 'PUT'];
 
-export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeave, sendChat }) {
+export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseItemName, onLeave, sendChat }) {
+  const getItemName = (id) => (id === 'dup' ? 'Nhân bản tướng' : baseItemName(id));
   const screen = document.querySelector('#tft-screen');
   const view = document.querySelector('#term-view');
   const input = document.querySelector('#term-cmd');
@@ -71,10 +72,27 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
   });
 
   // ---------- Commands ----------
+  const copyCode = async () => {
+    const code = getRoom()?.code;
+    if (!code) return;
+    let copied = false;
+    try { await navigator.clipboard.writeText(code); copied = true; } catch { /* fall back below */ }
+    if (!copied) {
+      const area = document.createElement('textarea');
+      area.value = code;
+      area.style.cssText = 'position:fixed;opacity:0';
+      document.body.append(area);
+      area.select();
+      try { copied = document.execCommand('copy'); } catch { copied = false; }
+      area.remove();
+    }
+    say(copied ? `copied session code ${code}` : `copy failed — code: ${code}`, copied ? 'ok' : 'err');
+  };
+
   const HELP = [
     'keys: 1-5 buy · D roll · F xp · L lock · arrows move cursor · Enter pick up / drop',
-    '      E sell · I cycle item · C equip item · R ready · Tab fight details · ` command line · Esc Esc hide',
-    'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · pick N',
+    '      E sell · X select item · C equip item · V strip items · Y copy code · R ready · Tab fight details · ` command line · Esc Esc hide',
+    'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · strip [cell] · copy · pick N',
     '      ready · logs · say TEXT · rematch · help · exit',
   ];
 
@@ -102,6 +120,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
       case 'lock': case 'l': return act({ type: 'lock' });
       case 'sell': case 'e': return act({ type: 'sell', target: args[0] ?? cellAt(local.cursor) });
       case 'move': case 'mv': return act({ type: 'move', from: args[0], to: args[1] });
+      case 'strip': case 'v': return act({ type: 'strip', target: args[0] ?? cellAt(local.cursor) });
+      case 'copy': case 'y': await copyCode(); return;
       case 'item': case 'i': return act({ type: 'item', item: args[0], target: args[1] ?? cellAt(local.cursor) });
       default: fail(`command not found: ${command} (try 'help')`);
     }
@@ -181,6 +201,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
     if (key === '`' || key === '/' || key === ':') { event.preventDefault(); input.focus(); return; }
     if (key === 'tab') { event.preventDefault(); local.detail = !local.detail; render(); return; }
     if (key === 'r') { event.preventDefault(); await readyToggle(); return; }
+    if (key === 'y') { event.preventDefault(); await copyCode(); return; }
     if (tft?.stage === 'init') {
       if (/^[1-4]$/.test(key)) await act({ type: 'pick', slot: key });
       return;
@@ -192,7 +213,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
       case 'f': await act({ type: 'xp' }); return;
       case 'l': await act({ type: 'lock' }); return;
       case 'e': await act({ type: 'sell', target: cellAt(local.cursor) }); return;
-      case 'i': local.selectedItem = (local.selectedItem + 1) % Math.max(1, tft.me.items.length); render(); return;
+      case 'v': await act({ type: 'strip', target: cellAt(local.cursor) }); return;
+      case 'x': local.selectedItem = (local.selectedItem + 1) % Math.max(1, tft.me.items.length); render(); return;
       case 'c':
         await act({ type: 'item', item: local.selectedItem + 1, target: cellAt(local.cursor) });
         local.selectedItem = 0;
@@ -312,7 +334,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
   const itemsLine = (tft) => {
     const items = tft.me.items;
     if (!items.length) return '  items  <span class="dim">(none)</span>';
-    return `  items  ${items.map((id, index) => `<span class="${index === local.selectedItem ? 'cur' : ''}">[${index + 1}] ${esc(getItemName(id))}</span>`).join('  ')}  <span class="dim">(I cycle · C equip)</span>`;
+    return `  items  ${items.map((id, index) => `<span class="${index === local.selectedItem ? 'cur' : ''}">[${index + 1}] ${esc(getItemName(id))}</span>`).join('  ')}  <span class="dim">(X chọn · C lắp · V tháo đồ khỏi tướng)</span>`;
   };
 
   // Formats every event of the current fight once per state update; the view only reveals them over time.
@@ -386,7 +408,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
   const lobbyBlock = (room) => {
     const lines = room.players.map((player) => `  ${player.isSelf ? '→' : ' '} ${esc(pad(player.name, 20))} ${player.ready ? '<span class="ok">ready</span>' : '<span class="dim">waiting</span>'}  <span class="dim">score ${player.score}</span>`);
     const hint = room.players.length < 2
-      ? `waiting for peer… share code <span class="gold">${esc(room.code)}</span>`
+      ? `waiting for peer… share code <span class="gold">${esc(room.code)}</span> · press <span class="gold">Y</span> to copy`
       : 'press <span class="gold">R</span> or type <span class="gold">ready</span> to start';
     return `<span class="prompt">$</span> gw session status ${esc(room.code)}\n${lines.join('\n')}\n\n  ${hint}`;
   };

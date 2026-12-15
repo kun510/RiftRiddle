@@ -23,6 +23,8 @@ export const SHOP_ODDS = {
 };
 // XP needed to leave a level.
 export const XP_TO_NEXT = { 2: 2, 3: 6, 4: 10, 5: 16, 6: 24, 7: 32 };
+export const START_GOLD = 10;
+export const DUPLICATOR = 'dup'; // special loot: copies a champion
 export const ROWS = ['a', 'b']; // a = front line, b = back line
 export const COLUMNS = 5;
 export const CELLS = ROWS.flatMap((row) => Array.from({ length: COLUMNS }, (_, index) => `${row}${index + 1}`));
@@ -102,7 +104,7 @@ export function createTft(set, scoreIds, rand = Math.random) {
   const players = {};
   for (const scoreId of scoreIds) {
     players[scoreId] = {
-      hp: MAX_HP, gold: 2, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
+      hp: MAX_HP, gold: START_GOLD, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
       streak: 0, ready: false, nextUid: 1, last: null,
     };
   }
@@ -163,7 +165,7 @@ function freeCell(player, preferred) {
 // ---------- Rounds ----------
 
 export function incomeFor(player, info) {
-  const base = info.id.startsWith('1-') ? 3 : 5;
+  const base = info.id.startsWith('1-') ? 5 : 8;
   const interest = Math.min(3, Math.floor(player.gold / 10));
   const run = Math.abs(player.streak);
   const streak = run >= 5 ? 3 : run >= 4 ? 2 : run >= 2 ? 1 : 0;
@@ -340,10 +342,28 @@ export function act(tft, scoreId, action) {
       if (!itemId) return fail('Không có trang bị này.');
       const unit = findUnit(player, action.target);
       if (!unit) return fail('Không có tướng ở vị trí này.');
+      if (itemId === DUPLICATOR) {
+        if (player.units.length >= CELLS.length + BENCH_SIZE || freeCell(player) === null) return fail('Hàng chờ đã đầy, không thể nhân bản.');
+        if (tft.pool[unit.id] <= 0) return fail('Hết tướng này trong kho chung.');
+        tft.pool[unit.id] -= 1;
+        newUnit(tft, player, unit.id);
+        player.items.splice(index, 1);
+        const merged = mergeAll(tft, player);
+        return { ok: true, message: `duplicated ${tft.set.units[unit.id].name}${merged.length ? ` · ${merged.join(' ')}` : ''}` };
+      }
       if (unit.items.length >= MAX_ITEMS_PER_UNIT) return fail('Tướng đã đủ 3 trang bị.');
       unit.items.push(itemId);
       player.items.splice(index, 1);
       return { ok: true, message: `equipped ${itemId} → ${tft.set.units[unit.id].name}` };
+    }
+    case 'strip': {
+      const unit = findUnit(player, action.target);
+      if (!unit) return fail('Không có tướng ở vị trí này.');
+      if (!unit.items.length) return fail('Tướng này không có trang bị.');
+      const count = unit.items.length;
+      player.items.push(...unit.items);
+      unit.items = [];
+      return { ok: true, message: `removed ${count} item(s) from ${tft.set.units[unit.id].name}` };
     }
     case 'ready':
       player.ready = !player.ready;
@@ -447,7 +467,7 @@ const PVE_TABLE = [
   { count: 4, hp: 1800, auto: 90, armor: 48 },
 ];
 
-function monsterTeam(round, pveIndex) {
+function monsterTeam(round, pveIndex, scale = 1) {
   const row = PVE_TABLE[pveIndex] ?? (() => {
     const extra = pveIndex - PVE_TABLE.length + 1;
     const last = PVE_TABLE.at(-1);
@@ -456,8 +476,8 @@ function monsterTeam(round, pveIndex) {
   return Array.from({ length: row.count }, (_, index) => ({
     id: 'monster', side: 1, name: ['Krug', 'Gromp', 'Raptor', 'Wolf', 'Murk', 'Scuttle'][index % 6],
     pos: `${index < 3 ? 'a' : 'b'}${(index % 3) + 2}`, row: index < 3 ? 'a' : 'b', col: (index % 3) + 2,
-    hp: row.hp, maxHp: row.hp, armor: row.armor, mr: row.armor,
-    auto: row.auto, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
+    hp: row.hp * scale, maxHp: row.hp * scale, armor: row.armor, mr: row.armor,
+    auto: row.auto * scale, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
   }));
 }
 
@@ -559,13 +579,20 @@ export function startCombat(tft, data) {
     return boardUnits(player).map((unit) => fighterFrom(tft, data, player, unit, side, effects[side]));
   };
   let sides;
+  let result;
+  const seed = `${tft.seed ?? 'tft'}:${tft.round}`;
   if (info.type === 'pve') {
-    const monsters = monsterTeam(tft.round, pveIndexOf(tft.round));
-    sides = [build(firstId, 0), monsters];
+    // Monster jobs are always cleared: if the board still loses, the monsters are softened and the fight replayed.
+    for (const scale of [1, 0.7, 0.5, 0.35, 0.22, 0.12, 0.06, 0.02]) {
+      sides = [build(firstId, 0), monsterTeam(tft.round, pveIndexOf(tft.round), scale)];
+      result = simulateFight(sides, seed);
+      if (result.winner === 0) break;
+    }
+    if (result.winner !== 0) result = { ...result, winner: 0, survivors: [Math.max(1, result.survivors[0]), 0] };
   } else {
     sides = [build(firstId, 0), build(secondId, 1)];
+    result = simulateFight(sides, seed);
   }
-  const result = simulateFight(sides, `${tft.seed ?? 'tft'}:${tft.round}`);
   const lastEvent = result.events.at(-1)?.t ?? 5;
   const boards = [firstId, secondId].map((scoreId) => boardUnits(tft.players[scoreId]).map((unit) => ({ id: unit.id, star: unit.star, pos: unit.pos })));
   tft.combat = {
@@ -575,6 +602,9 @@ export function startCombat(tft, data) {
   };
   return tft.combat;
 }
+
+const DUPLICATOR_CHANCE = 0.22;
+const lootDrop = (tft) => (tft.rand() < DUPLICATOR_CHANCE ? DUPLICATOR : pickOne(tft.set.loot, tft.rand));
 
 // Applies the stored result: damage, streaks, loot. Returns a summary and sets tft.over when someone dies.
 export function finishCombat(tft) {
@@ -586,14 +616,11 @@ export function finishCombat(tft) {
   if (info.type === 'pve') {
     if (result.winner === 0) {
       for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = pickOne(tft.set.loot, tft.rand);
+        const item = lootDrop(tft);
         first.items.push(item);
         summary.loot.push(item);
       }
-      for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = pickOne(tft.set.loot, tft.rand);
-        second.items.push(item);
-      }
+      for (let count = 0; count < (info.loot ?? 1); count += 1) second.items.push(lootDrop(tft));
     }
     // PvE never costs health.
   } else if (result.winner === null) {
