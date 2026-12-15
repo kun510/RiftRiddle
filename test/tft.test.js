@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createBattleData } from '../src/battle.js';
 import {
-  MAX_LEVEL, POOL_COPIES, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
+  MAX_LEVEL, POOL_COPIES, refreshShop, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
   startCombat, startInit,
 } from '../src/tft.js';
 
@@ -237,4 +237,33 @@ test('level cap is 9; a shovel is rare and its third row only opens while a cham
     assert.ok(bag.items.filter((item) => item === 'shovel').length <= 2);
   }
   assert.ok(shovels / total < 0.15, `shovel rate ${shovels / total}`);
+});
+
+test('a 3-star 5-cost champion crushes a strong board; shops refill when a tier runs dry; duplicator ignores the pool', () => {
+  const tft = newGame(7);
+  const a = tft.players.a;
+  const b = tft.players.b;
+  a.level = 9;
+  b.level = 9;
+  a.units = [{ uid: 1, id: 'Yasuo', star: 3, items: [], pos: 'a3' }];
+  b.units = ['Zed', 'Warwick', 'Orianna', 'Mordekaiser', 'Tryndamere', 'Elise'].map((id, index) => ({ uid: index + 1, id, star: 2, items: [], pos: `${index < 3 ? 'a' : 'b'}${(index % 3) + 2}` }));
+  tft.round = 5; // a PvP round
+  startCombat(tft, data);
+  assert.equal(finishCombat(tft).winner, 0);
+
+  const game = newGame(8);
+  const fiveCost = set.ids.filter((id) => set.units[id].cost === 5);
+  for (const id of fiveCost) game.pool[id] = 0;
+  game.players.a.level = 9;
+  refreshShop(game, game.players.a);
+  assert.ok(game.players.a.shop.every(Boolean), 'no empty shop slots');
+  assert.ok(game.players.a.shop.every((id) => set.units[id].cost < 5));
+
+  const dup = newGame(9);
+  const id = set.ids.find((candidate) => set.units[candidate].cost === 1);
+  dup.players.a.units = [{ uid: 99, id, star: 1, items: [], pos: 'b3' }];
+  dup.pool[id] = 0;
+  dup.players.a.items.push('dup');
+  assert.ok(act(dup, 'a', { type: 'item', item: dup.players.a.items.indexOf('dup') + 1, target: 'b3' }).ok);
+  assert.equal(dup.players.a.units.filter((unit) => unit.id === id).length, 2);
 });

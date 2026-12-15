@@ -235,6 +235,23 @@ function addXp(player, amount) {
   if (player.level >= MAX_LEVEL) player.xp = 0;
 }
 
+// One shop champion of the wanted cost. When that tier is empty it falls back to cheaper tiers, then dearer ones.
+function rollChampion(tft, wanted) {
+  const order = [...Array.from({ length: wanted }, (_, index) => wanted - index), ...Array.from({ length: 5 - wanted }, (_, index) => wanted + 1 + index)];
+  for (const attempt of order) {
+    const candidates = tft.set.ids.filter((id) => tft.set.units[id].cost === attempt && tft.pool[id] > 0);
+    if (!candidates.length) continue;
+    const total = candidates.reduce((sum, id) => sum + tft.pool[id], 0);
+    let pick = tft.rand() * total;
+    for (const id of candidates) {
+      pick -= tft.pool[id];
+      if (pick < 0) return id;
+    }
+    return candidates.at(-1);
+  }
+  return null;
+}
+
 export function refreshShop(tft, player) {
   const odds = SHOP_ODDS[player.level];
   player.shop = Array.from({ length: 5 }, () => {
@@ -244,19 +261,16 @@ export function refreshShop(tft, player) {
       roll -= odds[index];
       if (roll < 0) { cost = index + 1; break; }
     }
-    for (let attempt = cost; attempt >= 1; attempt -= 1) {
-      const candidates = tft.set.ids.filter((id) => tft.set.units[id].cost === attempt && tft.pool[id] > 0);
-      if (!candidates.length) continue;
-      const total = candidates.reduce((sum, id) => sum + tft.pool[id], 0);
-      let pick = tft.rand() * total;
-      for (const id of candidates) {
-        pick -= tft.pool[id];
-        if (pick < 0) return id;
-      }
-      return candidates.at(-1);
-    }
-    return null;
+    return rollChampion(tft, cost);
   });
+}
+
+// A champion whose last copy was just taken disappears from both shops and is replaced by another one of the same tier.
+function refillDepleted(tft) {
+  for (const scoreId of tft.scoreIds) {
+    const player = tft.players[scoreId];
+    player.shop = player.shop.map((id) => (id && tft.pool[id] <= 0 ? rollChampion(tft, tft.set.units[id].cost) : id));
+  }
 }
 
 // ---------- Player actions (plan phase) ----------
@@ -319,13 +333,14 @@ export function act(tft, scoreId, action) {
       if (!id) return fail('Ô shop trống.');
       const info = tft.set.units[id];
       if (player.gold < info.cost) return fail(`Không đủ vàng (cần ${info.cost}).`);
-      if (tft.pool[id] <= 0) { player.shop[slot] = null; return fail('Hết tướng này trong kho chung.'); }
+      if (tft.pool[id] <= 0) { refillDepleted(tft); return fail('Tướng này đã hết trong kho chung, shop đã đổi sang tướng khác.'); }
       const hasRoom = player.units.length < CELLS.length + BENCH_SIZE && freeCell(player) !== null;
       const willMerge = player.units.filter((unit) => unit.id === id && unit.star === 1).length >= 2;
       if (!hasRoom && !willMerge) return fail('Hàng chờ đã đầy.');
       player.gold -= info.cost;
       tft.pool[id] -= 1;
       player.shop[slot] = null;
+      refillDepleted(tft);
       const unit = newUnit(tft, player, id, null);
       const messages = mergeAll(tft, player);
       return { ok: true, message: `bought ${info.name} (-${info.cost})`, extra: messages };
@@ -382,8 +397,9 @@ export function act(tft, scoreId, action) {
       if (!unit) return fail('Không có tướng ở vị trí này.');
       if (itemId === DUPLICATOR) {
         if (player.units.length >= CELLS.length + BENCH_SIZE || freeCell(player) === null) return fail('Hàng chờ đã đầy, không thể nhân bản.');
-        if (tft.pool[unit.id] <= 0) return fail('Hết tướng này trong kho chung.');
-        tft.pool[unit.id] -= 1;
+        // a duplicator is outside the shared pool: it works even when every copy is taken
+        tft.pool[unit.id] = Math.max(0, tft.pool[unit.id] - 1);
+        refillDepleted(tft);
         newUnit(tft, player, unit.id);
         player.items.splice(index, 1);
         const merged = mergeAll(tft, player);
@@ -464,7 +480,16 @@ export function activeTraits(tft, player) {
 // ---------- Combat ----------
 
 const STAR_LEVEL = { 1: 8, 2: 12, 3: 16 };
-const STAR_POWER = { 1: 1, 2: 1.35, 3: 1.9 };
+// HP x1.8 and damage x1.5 per star; a 3-star 5-cost champion fires a skill worth ~18x (12x the 2-star) at the whole enemy team.
+const HP_STAR = { 1: 1, 2: 1.8, 3: 3.24 };
+const DMG_STAR = { 1: 1, 2: 1.5, 3: 2.25 };
+const NUKE_MULT = 18;
+// Standard resist formula is 100/(100+d); RAW_SCALE keeps overall damage in the range the board was balanced for.
+const RAW_SCALE = 1.5;
+const NUKE_STUN = 8;
+// Counter matrix: [attacker trait, target trait, factor]
+const COUNTERS = [['Marksman', 'Tank', 1.2], ['Mage', 'Marksman', 1.2], ['Mage', 'Assassin', 1.2], ['Assassin', 'Marksman', 1.15], ['Tank', 'Mage', 1.15], ['Fighter', 'Assassin', 1.15]];
+const counterFactor = (attacker, target) => COUNTERS.reduce((best, [from, to, factor]) => (attacker.traits?.includes(from) && target.traits?.includes(to) ? Math.max(best, factor) : best), 1);
 const COST_POWER = { 1: 0.85, 2: 0.95, 3: 1.05, 4: 1.2, 5: 1.4 };
 const DUMMY = { hp: 2000, armor: 60, mr: 50, mobility: 0, abilities: [], effects: new Set(), tenacity: 0, spell: 'flash', profile: { melee: true }, level: 10, range: 175, moveSpeed: 340 };
 
@@ -490,17 +515,28 @@ function fighterFrom(tft, data, player, unit, sideIndex, bonuses) {
     if (bonus.scope === 'members' && !unitTraits(tft, unit).includes(name)) continue;
     for (const [key, value] of Object.entries(bonus.eff)) mods[key] += value;
   }
-  const power = STAR_POWER[unit.star] * COST_POWER[info.cost];
+  const power = COST_POWER[info.cost];
+  const nuke = info.cost === 5 && unit.star === 3;
+  const spellStar = nuke ? NUKE_MULT : DMG_STAR[unit.star];
   const physical = state.profile.damageType !== 'magic';
-  const hp = state.hp * power * (1 + mods.hp);
+  // A 3-star 5-cost champion is a boss: at least 9999 hp (or +4500), +100 armor and magic resist so it survives to cast.
+  const hp = nuke
+    ? Math.max(9999, state.hp * power * HP_STAR[unit.star] * (1 + mods.hp) + 4500)
+    : state.hp * power * HP_STAR[unit.star] * (1 + mods.hp);
+  const bossResist = nuke ? 100 : 0;
   const tags = state.profile.roles ?? [];
   return {
     id: unit.id, side: sideIndex, name: `${info.name} ${unit.star}`, pos: unit.pos,
     row: unit.pos[0], col: Number(unit.pos[1]), hp, maxHp: hp,
-    armor: state.armor * (1 + mods.resist), mr: state.mr * (1 + mods.resist),
-    auto: profile.auto * state.attackSpeed * power * (1 + mods.dmg),
-    spell: profile.combo * power * (1 + mods.dmg) * (1 + mods.spell),
-    interval: 7 / (1 + mods.spellRate), clock: 0,
+    armor: state.armor * (1 + mods.resist) + bossResist, mr: state.mr * (1 + mods.resist) + bossResist,
+    auto: profile.auto * state.attackSpeed * power * DMG_STAR[unit.star] * (1 + mods.dmg) * RAW_SCALE,
+    spell: profile.combo * power * spellStar * (1 + mods.dmg) * (1 + mods.spell) * RAW_SCALE, nuke,
+    interval: 7 / (1 + mods.spellRate) / (1 + Math.min(60, state.haste ?? 0) / 100), clock: 0,
+    traits: unitTraits(tft, unit),
+    // item passives: percent pen, flat lethality, armor/magic shred (-30%), omnivamp, anti-heal, crit
+    penAr: Math.min(0.8, mods.pen + (state.armorPen ?? 0) / 100), penMr: Math.min(0.8, mods.pen + (state.magicPenPercent ?? 0) / 100),
+    lethality: state.lethality ?? 0, shred: state.effects.has('armorShred') || state.effects.has('magicShred'), antiHeal: state.effects.has('antiHeal'),
+    omni: ((state.omnivamp ?? 0) + (state.lifesteal ?? 0)) / 100, critChance: Math.max(25, state.crit ?? 0) / 100, critMult: 1.4 + ((state.critDamage ?? 1.75) - 1.75),
     ranged: state.range >= 350, assassin: tags.includes('assassin'), aoe: state.abilities.some(({ ability }) => ability.aoe && ability.damage.length),
     physical, pen: mods.pen, alive: true,
   };
@@ -526,12 +562,17 @@ function monsterTeam(round, pveIndex, scale = 1) {
     pos: `${index < 3 ? 'a' : 'b'}${(index % 3) + 2}`, row: index < 3 ? 'a' : 'b', col: (index % 3) + 2,
     hp: row.hp * scale, maxHp: row.hp * scale, armor: row.armor, mr: row.armor,
     auto: row.auto * scale, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
+    traits: [], penAr: 0, penMr: 0, lethality: 0, shred: false, antiHeal: false, omni: 0, critChance: 0, critMult: 1.4,
   }));
 }
 
 const resistFactor = (target, attacker, physical) => {
-  const resist = (physical ? target.armor : target.mr) * (1 - attacker.pen);
-  return (100 + (physical ? 60 : 50)) / (100 + Math.max(0, resist));
+  let defense = physical ? target.armor : target.mr;
+  if (attacker.shred) defense *= 0.7;
+  defense *= 1 - (physical ? attacker.penAr : attacker.penMr);
+  if (physical) defense -= attacker.lethality ?? 0;
+  const reduction = defense >= 0 ? 100 / (100 + defense) : 2 - 100 / (100 - defense);
+  return reduction * counterFactor(attacker, target);
 };
 
 // Simulates one fight. `sides` = [fighters of side 0, fighters of side 1]. Returns events + survivors.
@@ -553,7 +594,8 @@ export function simulateFight(sides, seed) {
     const front = enemies.filter((enemy) => enemy.row === 'a');
     const pool = !unit.ranged && front.length ? front : enemies;
     return pool.reduce((best, enemy) => {
-      const distance = Math.abs(enemy.col - unit.col) + (enemy.row !== 'a' ? 0.5 : 0) + rand() * 0.1;
+      // tanks taunt: melee attackers prefer them
+      const distance = Math.abs(enemy.col - unit.col) + (enemy.row !== 'a' ? 0.5 : 0) + (!unit.ranged && enemy.traits?.includes('Tank') ? -1.5 : 0) + rand() * 0.1;
       return !best || distance < best.distance ? { enemy, distance } : best;
     }, null).enemy;
   };
@@ -561,14 +603,19 @@ export function simulateFight(sides, seed) {
   while (time < 45 && alive(0).length && alive(1).length) {
     time += dt;
     const damage = new Map();
-    const add = (target, amount) => damage.set(target, (damage.get(target) ?? 0) + amount);
+    const dealt = new Map();
+    const add = (target, amount, from) => {
+      damage.set(target, (damage.get(target) ?? 0) + amount);
+      dealt.set(from, (dealt.get(from) ?? 0) + amount);
+      if (from.antiHeal) target.healCutUntil = time + 5;
+    };
     for (const unit of all) {
-      if (!unit.alive) continue;
+      if (!unit.alive || (unit.stunUntil ?? 0) > time) continue;
       const target = pickTarget(unit, time);
       if (!target) continue;
       if (!unit.ranged && unit.row !== 'a' && time < 1) continue;
-      const autoDamage = unit.auto * dt * resistFactor(target, unit, unit.physical);
-      add(target, autoDamage);
+      const autoDamage = unit.auto * dt * resistFactor(target, unit, unit.physical) * (rand() < unit.critChance ? unit.critMult : 1);
+      add(target, autoDamage, unit);
       unit.acc = (unit.acc ?? 0) + autoDamage;
       unit.hitClock = (unit.hitClock ?? rand() * 2) + dt;
       if (unit.hitClock >= 3 && unit.auto > 0) {
@@ -580,13 +627,21 @@ export function simulateFight(sides, seed) {
       if (unit.spell > 0 && unit.clock >= unit.interval) {
         unit.clock = 0;
         const amount = unit.spell * resistFactor(target, unit, unit.physical);
-        add(target, amount);
-        if (unit.aoe) {
+        add(target, amount, unit);
+        if (unit.nuke) {
+          for (const enemy of alive(1 - unit.side).filter((candidate) => candidate !== target)) add(enemy, unit.spell * resistFactor(enemy, unit, unit.physical), unit);
+          for (const enemy of alive(1 - unit.side)) enemy.stunUntil = time + NUKE_STUN;
+        } else if (unit.aoe) {
           const nearby = alive(1 - unit.side).filter((enemy) => enemy !== target).slice(0, 2);
-          for (const enemy of nearby) add(enemy, amount * 0.5);
+          for (const enemy of nearby) add(enemy, amount * 0.5, unit);
         }
         events.push({ t: Math.round(time * 10) / 10, k: 'skill', s: unit.side, a: unit.name, b: target.name, d: Math.round(amount) });
       }
+    }
+    for (const [attacker, total] of dealt) {
+      if (!attacker.omni || !attacker.alive) continue;
+      const cut = (attacker.healCutUntil ?? 0) > time ? 0.67 : 1;
+      attacker.hp = Math.min(attacker.maxHp, attacker.hp + total * attacker.omni * cut);
     }
     for (const [target, amount] of damage) {
       target.hp -= amount;
@@ -655,7 +710,7 @@ export function startCombat(tft, data) {
   return tft.combat;
 }
 
-const DUPLICATOR_CHANCE = 0.18;
+const DUPLICATOR_CHANCE = 0.07;
 const PAN_CHANCE = 0.05;
 const EMBLEM_CHANCE = 0.1;
 const lootDrop = (tft, player) => {
