@@ -1,0 +1,13 @@
+{
+  "name": "Set 1",
+  "champions": [
+    ["Garen", 1], ["Poppy", 1], ["Lux", 2], ["Sona", 2], ["Vayne", 3], ["JarvanIV", 4], ["Fiora", 5],
+    ["Irelia", 1], ["Shen", 1], ["Ahri", 2], ["Rakan", 2], ["Jhin", 3], ["Zed", 4], ["Yasuo", 5],
+    ["Blitzcrank", 1], ["Twitch", 1], ["Janna", 2], ["Ekko", 2], ["Viktor", 3], ["Warwick", 4], ["Jinx", 5],
+    ["Caitlyn", 1], ["Vi", 1], ["Heimerdinger", 2], ["Ezreal", 2], ["Jayce", 3], ["Orianna", 4], ["Seraphine", 5],
+    ["Darius", 1], ["Sion", 1], ["Katarina", 2], ["Draven", 2], ["Swain", 3], ["Leblanc", 3], ["Mordekaiser", 4],
+    ["Olaf", 1], ["Nunu", 1], ["Ashe", 2], ["Braum", 2], ["Lissandra", 3], ["Sejuani", 3], ["Tryndamere", 4],
+    ["Maokai", 1], ["Yorick", 1], ["Karthus", 2], ["Kalista", 2], ["Thresh", 3], ["Viego", 3], ["Elise", 4],
+    ["Chogath", 1], ["Kaisa", 1], ["Malzahar", 2], ["Khazix", 2], ["Velkoz", 3], ["RekSai", 3], ["Kassadin", 4]
+  ]
+}

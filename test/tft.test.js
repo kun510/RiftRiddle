@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createBattleData } from '../src/battle.js';
+import {
+  SCHEDULE, act, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
+  startCombat, startInit,
+} from '../src/tft.js';
+
+const read = (name) => JSON.parse(readFileSync(new URL(`../data/${name}`, import.meta.url), 'utf8'));
+const combat = read('combat.json');
+const catalogue = read('champions.json');
+const data = createBattleData(combat);
+const set = buildSet(catalogue.champions, read('tft-set.json'), combat.items);
+
+function newGame(seed = 1) {
+  const tft = createTft(set, ['a', 'b'], seededRandom(seed));
+  tft.seed = `t${seed}`;
+  startInit(tft);
+  pickInit(tft, tft.init.order[0], 0);
+  pickInit(tft, tft.init.order[1], 0);
+  beginRound(tft);
+  return tft;
+}
+
+test('the set has 56 champions across 5 cost tiers with traits', () => {
+  assert.equal(set.ids.length, 56);
+  assert.deepEqual([...new Set(set.ids.map((id) => set.units[id].cost))].sort(), [1, 2, 3, 4, 5]);
+  assert.ok(set.ids.every((id) => set.units[id].traits.length >= 2));
+});
+
+test('three copies merge into the next star and the pool is conserved', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  player.gold = 100;
+  const id = set.ids.find((candidate) => set.units[candidate].cost === 1);
+  for (let index = 0; index < 3; index += 1) {
+    player.shop[0] = id;
+    assert.ok(act(tft, 'a', { type: 'buy', slot: 1 }).ok);
+  }
+  const merged = player.units.filter((unit) => unit.id === id);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].star, 2);
+  const sold = act(tft, 'a', { type: 'sell', target: merged[0].pos });
+  assert.ok(sold.ok);
+  assert.equal(tft.pool[id], 14 - (player.units.some((unit) => unit.id === id) ? 1 : 0));
+});
+
+test('economy: buying needs gold, rolling costs 2 and interest grows income', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  player.gold = 0;
+  assert.equal(act(tft, 'a', { type: 'roll' }).ok, false);
+  player.gold = 50;
+  assert.ok(act(tft, 'a', { type: 'roll' }).ok);
+  assert.equal(player.gold, 48);
+  const before = player.gold;
+  tft.stage = 'combat';
+  tft.round += 1;
+  beginRound(tft);
+  assert.equal(player.gold, before + 3 + 3); // stage-1 base income + max interest
+});
+
+test('board size is capped by level and swaps are allowed', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  player.gold = 100;
+  for (let index = 0; index < 5; index += 1) {
+    player.shop[0] = set.ids.filter((id) => set.units[id].cost === 1)[index];
+    act(tft, 'a', { type: 'buy', slot: 1 });
+  }
+  autoArrange(player);
+  assert.ok(boardUnits(player).length <= player.level);
+  const bench = player.units.find((unit) => unit.pos.startsWith('z'));
+  assert.equal(act(tft, 'a', { type: 'move', from: bench.pos, to: 'a1' }).ok, boardUnits(player).length < player.level);
+});
+
+test('combat is deterministic for a seed and PvE never costs health', () => {
+  const run = () => {
+    const tft = newGame(7);
+    startCombat(tft, data);
+    return { tft, summary: finishCombat(tft) };
+  };
+  const first = run();
+  const second = run();
+  assert.deepEqual(first.tft.combat.result.events, second.tft.combat.result.events);
+  assert.equal(first.tft.players.a.hp, 70);
+  assert.equal(SCHEDULE[0].type, 'pve');
+});
+
+test('a PvP loss costs health and ends the game at zero', () => {
+  const tft = newGame(3);
+  tft.round = 3; // 2-1, a PvP round
+  tft.stage = 'plan';
+  tft.players.b.hp = 1;
+  startCombat(tft, data);
+  tft.combat.result.winner = 0;
+  tft.combat.result.survivors = [2, 0];
+  finishCombat(tft);
+  assert.equal(tft.players.b.hp, 0);
+  assert.equal(tft.stage, 'over');
+  assert.equal(tft.over.winner, 'a');
+});
+
+test('trait tiers activate by distinct champions on the board', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  const demacia = set.ids.filter((id) => set.units[id].traits.includes('Demacia')).slice(0, 2);
+  player.units = demacia.map((id, index) => ({ uid: index + 1, id, star: 1, items: [], pos: `a${index + 1}` }));
+  const trait = activeTraits(tft, player).find((entry) => entry.name === 'Demacia');
+  assert.equal(trait.count, 2);
+  assert.equal(trait.tier, 1);
+});

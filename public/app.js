@@ -1,3 +1,5 @@
+import { createTerminal } from './terminal.js';
+
 const socket = window.io();
 const homeScreen = document.querySelector('#home-screen');
 const roomScreen = document.querySelector('#room-screen');
@@ -16,6 +18,7 @@ const gameModeLabels = {
   ability: 'Kỹ năng',
   draft: 'Đấu đội BO5',
   aram: 'ARAM BO5',
+  tft: 'Terminal',
 };
 const clueStatusIndicators = {
   correct: ['✓', 'Đúng'],
@@ -37,6 +40,23 @@ let roomJoinPending = false;
 let reconnectAttempts = 0;
 let reconnectRetryTimer;
 let roomJoinAttempt = 0;
+const SESSION_KEY = 'riftRiddleSession';
+let rejoinToken = null;
+
+function saveSession(room, name, token) {
+  if (token) rejoinToken = token;
+  if (!rejoinToken) return;
+  try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ code: room.code, name, token: rejoinToken })); } catch {}
+}
+
+function clearSession() {
+  rejoinToken = null;
+  try { sessionStorage.removeItem(SESSION_KEY); } catch {}
+}
+
+function loadSession() {
+  try { return JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch { return null; }
+}
 
 const escapeHtml = (value) =>
   String(value).replace(/[&<>"']/g, (character) => ({
@@ -89,6 +109,8 @@ function enterRoom(room) {
 }
 
 function returnToHome(code, name) {
+  clearSession();
+  terminal.hide();
   roomJoinAttempt += 1;
   clearTimeout(reconnectRetryTimer);
   reconnectRetryTimer = null;
@@ -119,11 +141,12 @@ function reconnectToRoom() {
   roomJoinPending = true;
   const code = roomState.code;
   const attempt = ++roomJoinAttempt;
-  socket.timeout(5000).emit('room:join', { name: self.name, code }, (error, response) => {
+  socket.timeout(5000).emit('room:join', { name: self.name, code, token: rejoinToken }, (error, response) => {
     if (attempt !== roomJoinAttempt) return;
     roomJoinPending = false;
     if (!error && response?.ok) {
       enterRoom(response.room);
+      saveSession(response.room, self.name, response.token);
       showToast('Đã kết nối lại phòng.');
       return;
     }
@@ -149,12 +172,12 @@ document.querySelector('#create-room').addEventListener('click', () => {
     name: getName(),
     timerSeconds,
     gameMode: gameModeInput.value,
-  }, ({ room }) => enterRoom(room));
+  }, ({ room, token }) => { enterRoom(room); saveSession(room, getName(), token); });
 });
 
 document.querySelector('#join-room').addEventListener('click', () => {
   showHomeError();
-  emitWithAck('room:join', { name: getName(), code: codeInput.value }, ({ room }) => enterRoom(room));
+  emitWithAck('room:join', { name: getName(), code: codeInput.value }, ({ room, token }) => { enterRoom(room); saveSession(room, getName(), token); });
 });
 
 timerEnabledInput.addEventListener('change', () => {
@@ -183,8 +206,29 @@ socket.on('disconnect', () => {
   showToast('Mất kết nối. Đang thử kết nối lại phòng…');
 });
 
+let resumeTried = false;
+function resumeSavedSession() {
+  if (resumeTried || roomState) return;
+  resumeTried = true;
+  const saved = loadSession();
+  if (!saved?.token || !saved.code || !saved.name) return;
+  rejoinToken = saved.token;
+  socket.timeout(5000).emit('room:join', { name: saved.name, code: saved.code, token: saved.token }, (error, response) => {
+    if (!error && response?.ok) {
+      enterRoom(response.room);
+      saveSession(response.room, saved.name, response.token);
+      showToast('Đã quay lại ván đang chơi.');
+    } else if (!error) {
+      clearSession();
+    }
+  });
+}
+
 socket.on('connect', () => {
-  if (!reconnectingRoom) return;
+  if (!reconnectingRoom) {
+    resumeSavedSession();
+    return;
+  }
   showToast('Đang kết nối lại phòng…');
   reconnectToRoom();
 });
@@ -194,6 +238,10 @@ socket.on('room:chat-message', (message) => {
   roomState.chatMessages ??= [];
   if (roomState.chatMessages.some((existing) => existing.id === message.id)) return;
   roomState.chatMessages.push(message);
+  if (roomState.gameMode === 'tft') {
+    terminal.render();
+    return;
+  }
   renderChatMessages();
 });
 
@@ -201,6 +249,26 @@ socket.on('connect_error', () => {
   if (roomState) showToast('Mất kết nối. Đang thử kết nối lại phòng…');
   else showHomeError('Không thể kết nối máy chủ trò chơi. Hãy tải lại trang.');
 });
+
+const terminal = createTerminal({
+  socket,
+  getRoom: () => roomState,
+  getItemName: (id) => itemById.get(String(id))?.name ?? String(id),
+  sendChat: (text) => socket.emit('room:chat:send', { text }, (response) => {
+    if (!response?.ok) terminal.say(response?.error ?? 'error', 'err');
+  }),
+  onLeave: () => leaveRoomFromTerminal(),
+});
+
+function leaveRoomFromTerminal() {
+  const self = roomState?.players.find((player) => player.isSelf);
+  const code = roomState?.code;
+  const name = self?.name ?? getName();
+  socket.timeout(5000).emit('room:leave', {}, () => {
+    returnToHome(code, name);
+    showToast('Đã rời phòng.');
+  });
+}
 
 function playerById(id) {
   return roomState.players.find((player) => player.id === id);
@@ -218,14 +286,18 @@ function setPickerOpen(wrapper, isOpen) {
 function renderChampionSuggestions(input, list, activeIndex = -1, excluded = null) {
   input.removeAttribute('aria-activedescendant');
   const query = input.value.trim().toLocaleLowerCase();
+  const normalize = (text) => text.toLocaleLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+  const normalizedQuery = normalize(query);
   const matchingChampions = champions
-    .filter((champion) => `${champion.name} ${champion.title} ${(champion.tags ?? []).join(' ')}`
-      .toLocaleLowerCase()
-      .includes(query));
+    .filter((champion) => normalize(champion.name).includes(normalizedQuery))
+    .sort((a, b) => {
+      const aStarts = normalize(a.name).startsWith(normalizedQuery) ? 0 : 1;
+      const bStarts = normalize(b.name).startsWith(normalizedQuery) ? 0 : 1;
+      return aStarts - bStarts || a.name.localeCompare(b.name);
+    });
   const excludedIds = excluded?.ids ?? new Set(roomState?.log.map((entry) => entry.championId).filter(Boolean));
   const matches = matchingChampions
-    .filter((champion) => !excludedIds.has(champion.id))
-    .slice(0, 8);
+    .filter((champion) => !excludedIds.has(champion.id));
 
   if (!matches.length) {
     const message = matchingChampions.length
@@ -363,8 +435,11 @@ function renderLog() {
     return '<div class="empty-history">Các lượt đoán và manh mối sẽ xuất hiện ở đây.<br>Hãy chọn tướng bí mật để bắt đầu.</div>';
   }
   return roomState.log.slice().reverse().map((entry) => {
+    if (entry.type === 'forfeit') {
+      return `<article class="guess-timeout"><span class="guess-timeout-mark">🏳</span><span><strong>${escapeHtml(entry.playerName)}</strong> đã hết 3 mạng vì hết giờ — xử thua.</span></article>`;
+    }
     if (entry.type === 'timeout') {
-      return `<article class="guess-timeout"><span class="guess-timeout-mark">⏱</span><span><strong>${escapeHtml(entry.playerName)}</strong> hết giờ — lượt được tự động bỏ qua.</span></article>`;
+      return `<article class="guess-timeout"><span class="guess-timeout-mark">⏱</span><span><strong>${escapeHtml(entry.playerName)}</strong> hết giờ — mất 1 mạng${entry.livesLeft !== undefined ? ` (còn ${entry.livesLeft}/3)` : ''}, lượt được tự động bỏ qua.</span></article>`;
     }
     const clues = entry.clues.map((clue) => {
       const [symbol, description] = clueStatusIndicators[clue.status] ?? clueStatusIndicators.unknown;
@@ -386,7 +461,7 @@ function renderSkillHints(abilities, label = 'GỢI Ý KỸ NĂNG', colorReveale
 function renderModeHint(hint, revealedSkillHints = [], wrongGuessCount = 0, abilityColorRevealed = false) {
   if (!hint) return '';
   if (hint.kind === 'emoji') {
-    return `<section class="mode-hint"><div class="mode-hint-label">GỢI Ý EMOJI</div><div class="mode-emojis">${hint.emojis.map(escapeHtml).join(' ')}</div></section>`;
+    return `<section class="mode-hint"><div class="mode-hint-label">GỢI Ý EMOJI</div><div class="mode-emojis">${hint.emojis.map((item) => (/\p{L}/u.test(item) ? `<span class="lane-chip">${escapeHtml(item)}</span>` : escapeHtml(item))).join(' ')}</div></section>`;
   }
   if (hint.kind === 'splash') {
     const zoom = Math.max(1, 6 - wrongGuessCount / 2);
@@ -464,6 +539,14 @@ let privateNoteScope = '';
 function renderRoom() {
   if (!roomState) return;
   clearInterval(timerInterval);
+  if (roomState.gameMode === 'tft') {
+    homeScreen.classList.add('hidden');
+    roomScreen.classList.add('hidden');
+    terminal.update();
+    return;
+  }
+  terminal.hide();
+  roomScreen.classList.remove('hidden');
   const self = roomState.players.find((player) => player.isSelf);
   const nextPrivateNoteScope = `${roomState.code}:${self?.id ?? ''}`;
   if (privateNoteScope !== nextPrivateNoteScope) {
@@ -1010,7 +1093,7 @@ function renderBattle(series) {
   }
   const progress = battle.complete || battle.skipped
     ? ''
-    : `<div class="turn-banner"><span class="turn-indicator"></span><span class="turn-banner-message"><strong>Trận đấu đang diễn ra…</strong></span><button id="battle-skip" class="copy-button" type="button">Bỏ qua → xem kết quả</button></div>`;
+    : `<div class="turn-banner"><span class="turn-indicator"></span><span class="turn-banner-message"><strong>Trận đấu đang diễn ra…</strong></span></div>`;
   const aram = series.mode === 'aram';
   return `${seriesHeader(series)}
     ${renderHud(battle, game, aram)}
@@ -1187,7 +1270,6 @@ function setupDraftControls() {
     }
   }
   document.querySelector('#next-game')?.addEventListener('click', () => emitWithAck('draft:ready', {}));
-  document.querySelector('#battle-skip')?.addEventListener('click', () => emitWithAck('draft:skip', {}));
   roomScreen.querySelectorAll('.battle-details, .hud-details, .team-sheets-wrap').forEach((details) => {
     details.addEventListener('toggle', () => {
       if (details.open) openBattleDetails.add(details.dataset.key);
