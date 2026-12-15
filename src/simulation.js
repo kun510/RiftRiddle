@@ -1522,13 +1522,14 @@ export function simulateGame(data, setup) {
   };
   const lastMinute = () => match.events.at(-1).minute;
 
-  // Early game.
-  laneEvents(3, 'Đi đường cấp 3', false);
-  scuttle(3.9);
+  // Early game: which plays happen, by whom and when is drawn from the seed, so no two games
+  // follow the same script.
+  laneEvents(rng.between(2.6, 3.6), 'Đi đường cấp 3', false);
+  if (rng.chance(0.7)) scuttle(rng.between(3.7, 4.6));
   const firstGanker = rng.pick(SIDES);
-  gank(firstGanker, rng.between(4.3, 4.8));
+  if (rng.chance(0.85)) gank(firstGanker, rng.between(4.3, 6));
 
-  // 5:00–20:00: scripted lane stories interleaved with objective windows as they come up.
+  // 5:00–20:00: a random mix of lane stories interleaved with objective windows as they come up.
   const stories = rng.shuffle(sideStories);
   const outerTowers = (start) => {
     let minute = start;
@@ -1548,14 +1549,19 @@ export function simulateGame(data, setup) {
     }
   };
   const agenda = [
-    { at: 7, run: (at) => laneEvents(at, 'Đi đường cấp 6 (có chiêu cuối)', true) },
-    { at: 9 + rng.between(0, 0.8), run: (at) => gank(other(firstGanker), at) },
-    { at: 10.4 + rng.between(0, 0.8), run: (at) => stories[0](at) },
-    { at: 12 + rng.between(0, 0.6), run: (at) => stories[1](at) },
-    { at: 13.3, run: (at) => outerTowers(at) },
-    { at: 17.6 + rng.between(0, 0.8), run: (at) => pickOff(match, at, usedPicks) },
-    { at: 19 + rng.between(0, 0.4), run: (at) => stories[2](at) },
+    { at: rng.between(6.4, 8), run: (at) => laneEvents(at, 'Đi đường cấp 6 (có chiêu cuối)', true) },
+    { at: rng.between(11.2, 15), run: (at) => outerTowers(at) },
   ];
+  if (rng.chance(0.8)) agenda.push({ at: rng.between(8.4, 10.8), run: (at) => gank(rng.chance(0.65) ? other(firstGanker) : rng.pick(SIDES), at) });
+  if (rng.chance(0.45)) agenda.push({ at: rng.between(11, 14.5), run: (at) => gank(rng.pick(SIDES), at) });
+  if (rng.chance(0.4)) agenda.push({ at: rng.between(7.5, 10), run: (at) => scuttle(at) });
+  const storyCount = 2 + Math.floor(rng.next() * 3);
+  for (let index = 0; index < storyCount; index += 1) {
+    agenda.push({ at: rng.between(9.5, 19.4), run: (at) => stories[index % stories.length](at) });
+  }
+  if (rng.chance(0.85)) agenda.push({ at: rng.between(15.5, 19), run: (at) => pickOff(match, at, usedPicks) });
+  if (rng.chance(0.3)) agenda.push({ at: rng.between(13, 18), run: (at) => pickOff(match, at, usedPicks) });
+  agenda.sort((first, second) => first.at - second.at);
   const midObjectives = ['dragon', 'grubs', 'herald'];
   match.lastScore = 0;
   while (agenda.length) {
@@ -1682,7 +1688,7 @@ export function simulateAram(data, setup) {
   const usedPicks = new Set();
   while (!match.result) {
     const decisive = minute >= 18;
-    const kind = decisive ? 'decisive' : fights === 0 ? 'poke' : rng.pick(['teamfight', 'teamfight', 'siege', 'poke', 'snowball']);
+    const kind = decisive ? 'decisive' : fights === 0 ? rng.pick(['poke', 'poke', 'teamfight', 'siege']) : rng.pick(['teamfight', 'teamfight', 'siege', 'poke', 'snowball']);
     if (kind === 'snowball') {
       pickOff(match, minute, usedPicks);
       match.events.at(-1).title = 'Ném tuyết bắt lẻ';

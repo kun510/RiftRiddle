@@ -1,6 +1,7 @@
 // Deterministic team-battle engine. Every result is derived from champion kits, stats, levels and
 // items; there is no randomness, so the same two drafts and builds always produce the same game.
 import { LANES, LANE_LABELS, laneFit } from './draft.js';
+import { CURATED_BUILDS } from './builds.js';
 
 // Analysis groups and starting weights (Player Skill is dropped because nobody controls the
 // champions; its 5% went to Matchup and Skill Analysis).
@@ -370,10 +371,28 @@ export function recommendBuild(data, championId, enemyIds = [], fixed = []) {
     }
     return top?.item ?? null;
   };
+  // Curated core build first (skipping anything already chosen and a second pair of boots).
+  const curated = (CURATED_BUILDS[championId] ?? []).filter((id) => data.itemsById.has(id));
+  for (const id of curated) {
+    const index = slots.findIndex((slot) => !slot);
+    const item = data.itemsById.get(id);
+    if (index < 0) break;
+    if (chosen.has(id) || (item.boots && hasBoots())) continue;
+    slots[index] = id;
+    chosen.add(id);
+    dampen(item);
+  }
+  // Keep the filler in the same damage family as the core (no Infinity Edge on an AP mage).
+  const categories = slots.filter(Boolean).map((id) => data.itemsById.get(id)?.category);
+  const apCount = categories.filter((category) => category === 'ap').length;
+  const adCount = categories.filter((category) => category === 'ad').length;
+  const forbidden = curated.length >= 4 && apCount >= 3 && adCount === 0 ? 'ad'
+    : curated.length >= 4 && adCount >= 3 && apCount === 0 ? 'ap' : null;
   const order = [0, 1, 2, 3, 4, 5].filter((index) => !slots[index]);
   for (const index of order) {
     const wantBoots = !hasBoots() && (index === 1 || order.at(-1) === index);
-    const item = best((candidate) => (wantBoots ? candidate.boots : !candidate.boots));
+    const item = best((candidate) => (wantBoots ? candidate.boots : !candidate.boots)
+      && candidate.category !== forbidden);
     if (!item) continue;
     slots[index] = item.id;
     chosen.add(item.id);

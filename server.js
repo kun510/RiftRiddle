@@ -303,6 +303,7 @@ function publicState(room, selfId) {
     name: player.name,
     ready: player.ready,
     isSelf: id === selfId,
+    disconnected: Boolean(player.disconnected),
     score: room.scores.get(player.scoreId).score,
     ownChampion:
       id === selfId && player.targetId ? championById.get(player.targetId)?.name ?? null : null,
@@ -394,6 +395,7 @@ function resetMatch(room) {
   for (const player of room.players.values()) {
     player.ready = false;
     player.targetId = null;
+    player.timeouts = 0;
   }
 }
 
@@ -403,6 +405,8 @@ function removePlayerFromRoom(socket) {
   socket.data.roomCode = null;
   if (!room) return;
 
+  const leaving = room.players.get(socket.id);
+  if (leaving?.graceTimer) clearTimeout(leaving.graceTimer);
   room.players.delete(socket.id);
   socket.leave(room.code);
   if (room.players.size === 0) {
@@ -420,6 +424,58 @@ function removePlayerFromRoom(socket) {
   room.expiryTimer.unref?.();
 }
 
+const RECONNECT_GRACE_MS = 2 * 60 * 1000;
+
+function removePlayerById(room, id) {
+  const player = room.players.get(id);
+  if (!player) return;
+  const roomCode = room.code;
+  if (player.graceTimer) clearTimeout(player.graceTimer);
+  room.players.delete(id);
+  if (room.players.size === 0) {
+    clearRoomExpiry(room);
+    rooms.delete(roomCode);
+    return;
+  }
+  clearRoomExpiry(room);
+  resetMatch(room);
+  broadcastState(room);
+  room.expiryTimer = setTimeout(() => {
+    if (room.players.size < 2) rooms.delete(roomCode);
+  }, 30 * 60 * 1000);
+  room.expiryTimer.unref?.();
+}
+
+function holdDisconnectedPlayer(socket) {
+  const room = rooms.get(socket.data.roomCode);
+  const player = room?.players.get(socket.id);
+  socket.data.roomCode = null;
+  if (!room || !player) return;
+  if (room.phase === 'lobby' || room.players.size < 2) {
+    socket.data.roomCode = room.code;
+    removePlayerFromRoom(socket);
+    return;
+  }
+  const id = socket.id;
+  player.disconnected = true;
+  player.graceTimer = setTimeout(() => removePlayerById(room, id), RECONNECT_GRACE_MS);
+  player.graceTimer.unref?.();
+  broadcastState(room);
+}
+
+function rekeyPlayer(room, oldId, newId) {
+  const entries = [...room.players.entries()].map(([id, player]) => (id === oldId ? [newId, player] : [id, player]));
+  room.players = new Map(entries);
+  const player = room.players.get(newId);
+  if (player.graceTimer) clearTimeout(player.graceTimer);
+  player.graceTimer = null;
+  player.disconnected = false;
+  if (room.turnPlayerId === oldId) room.turnPlayerId = newId;
+  if (room.winnerId === oldId) room.winnerId = newId;
+  for (const entry of room.log) if (entry.playerId === oldId) entry.playerId = newId;
+  for (const message of room.chatMessages) if (message.playerId === oldId) message.playerId = newId;
+}
+
 function sendError(ack, message) {
   if (typeof ack === 'function') ack({ ok: false, error: message });
 }
@@ -434,6 +490,8 @@ function clearTurnTimer(room) {
   room.turnExpiresAt = null;
 }
 
+const MAX_TIMEOUTS = 3;
+
 function startTurn(room, playerId) {
   clearTurnTimer(room);
   room.pendingGuessId = null;
@@ -441,14 +499,36 @@ function startTurn(room, playerId) {
   if (!room.timerSeconds) return;
 
   const expiresAt = Date.now() + room.timerSeconds * 1000;
+  const turnScoreId = room.players.get(playerId)?.scoreId;
   room.turnExpiresAt = expiresAt;
   room.turnTimer = setTimeout(() => {
-    if (room.phase !== 'playing' || room.turnPlayerId !== playerId || room.turnExpiresAt !== expiresAt) return;
+    const currentId = socketIdForScoreId(room, turnScoreId);
+    if (room.phase !== 'playing' || !currentId || room.turnPlayerId !== currentId || room.turnExpiresAt !== expiresAt) return;
+    playerId = currentId;
     const player = room.players.get(playerId);
     const opponentId = [...room.players.keys()].find((id) => id !== playerId);
     if (!player || !opponentId) return;
 
     room.log.push({ type: 'timeout', playerId, playerName: player.name });
+    player.timeouts = (player.timeouts ?? 0) + 1;
+    room.log.at(-1).livesLeft = MAX_TIMEOUTS - player.timeouts;
+    const opponent = room.players.get(opponentId);
+    if (player.timeouts >= MAX_TIMEOUTS) {
+      // Three lives per game: the third missed turn (not necessarily in a row) forfeits the game.
+      room.log.push({ type: 'forfeit', playerId, playerName: player.name });
+      try {
+        recordMatch(room, opponent);
+      } catch (error) {
+        console.error(`Không lưu được điểm trận đấu trong phòng ${room.code}:`, error);
+      }
+      clearTurnTimer(room);
+      room.phase = 'finished';
+      room.winnerId = opponentId;
+      room.nextStarterScoreId = opponent.scoreId;
+      room.turnPlayerId = null;
+      broadcastState(room);
+      return;
+    }
     startTurn(room, opponentId);
     broadcastState(room);
   }, room.timerSeconds * 1000);
@@ -517,6 +597,8 @@ async function getSplashSkinNumbers(champion) {
     }
 
     const skinNumbers = skins
+      // Chroma entries are named "Skin (Ruby)" and have no splash art (the CDN answers 403).
+      .filter((skin) => !/\([^)]*\)\s*$/.test(skin.name ?? ''))
       .map((skin) => skin.num)
       .filter((skinNumber) => Number.isSafeInteger(skinNumber) && skinNumber > 0);
     if (!skinNumbers.length) {
@@ -550,7 +632,7 @@ async function getModeHint(championId, gameMode) {
       Tank: '🛡️',
     };
     const regionEmojis = {
-      'Bandle City': '🎪',
+      'Bandle-city': '🎪',
       Bilgewater: '🏴‍☠️',
       Demacia: '🏰',
       Freljord: '❄️',
@@ -558,14 +640,14 @@ async function getModeHint(championId, gameMode) {
       Ixtal: '🌿',
       Noxus: '🟥',
       Piltover: '⚙️',
-      'Shadow Isles': '👻',
+      'Shadow-isles': '👻',
       Shurima: '🌞',
-      Targon: '⛰️',
-      'The Void': '🟣',
+      'Mount-targon': '⛰️',
+      Void: '🟣',
       Zaun: '🧪',
       Runeterra: '🌍',
     };
-    const positionEmojis = { Top: '🛡️', Jungle: '🌲', Mid: '🔮', Bottom: '🏹', Support: '💚' };
+    const positionEmojis = { Top: 'Top', Jungle: 'Rừng', Mid: 'Mid', Bottom: 'AD', Support: 'Hỗ trợ' };
     const emojis = [
       regionEmojis[metadata.regions?.[0]],
       roleEmojis[champion.tags?.[0]],
@@ -577,9 +659,24 @@ async function getModeHint(championId, gameMode) {
 
   if (gameMode === 'splash') {
     const skinNumbers = await getSplashSkinNumbers(champion);
+    const splashUrl = (skinNumber) => `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${encodeURIComponent(champion.id)}_${skinNumber}.jpg`;
+    // Make sure the picked image really exists; fall back to the default splash (skin 0).
+    let imageUrl = splashUrl(0);
+    for (const skinNumber of [...skinNumbers].sort(() => Math.random() - 0.5).slice(0, 4)) {
+      try {
+        const probe = await fetch(splashUrl(skinNumber), { method: 'HEAD', signal: AbortSignal.timeout(3000) });
+        if (probe.ok) {
+          imageUrl = splashUrl(skinNumber);
+          break;
+        }
+      } catch {
+        imageUrl = splashUrl(skinNumber);
+        break;
+      }
+    }
     return {
       kind: 'splash',
-      imageUrl: `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${encodeURIComponent(champion.id)}_${skinNumbers[randomInt(skinNumbers.length)]}.jpg`,
+      imageUrl,
       cropX: randomInt(2) * 100,
       cropY: randomInt(2) * 100,
     };
@@ -923,7 +1020,7 @@ io.on('connection', (socket) => {
     const scoreId = normalizePlayerName(playerName);
     const room = {
       code: makeRoomCode(),
-      players: new Map([[socket.id, { name: playerName, scoreId, ready: false, targetId: null, lastChatAt: 0 }]]),
+      players: new Map([[socket.id, { name: playerName, scoreId, ready: false, targetId: null, lastChatAt: 0, token: randomUUID() }]]),
       scores: new Map([[scoreId, { id: scoreId, name: playerName, score: 0 }]]),
       matchHistory: [],
       phase: 'lobby',
@@ -952,23 +1049,43 @@ io.on('connection', (socket) => {
     rooms.set(room.code, room);
     socket.data.roomCode = room.code;
     socket.join(room.code);
-    ack?.({ ok: true, room: publicState(room, socket.id) });
+    ack?.({ ok: true, room: publicState(room, socket.id), token: room.players.get(socket.id).token });
   });
 
-  socket.on('room:join', ({ name, code } = {}, ack) => {
+  socket.on('room:join', ({ name, code, token } = {}, ack) => {
     if (socket.data.roomCode) return sendError(ack, 'Bạn đang ở trong một phòng.');
     const playerName = cleanName(name);
     const roomCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
     if (!playerName) return sendError(ack, 'Hãy nhập tên hiển thị của bạn.');
     const room = rooms.get(roomCode);
     if (!room) return sendError(ack, 'Không tìm thấy phòng. Hãy kiểm tra lại mã.');
+    const returning = typeof token === 'string' && token
+      ? [...room.players.entries()].find(([, player]) => player.token === token)
+      : null;
+    if (returning) {
+      const [oldId, player] = returning;
+      if (oldId !== socket.id) {
+        const oldSocket = io.sockets.sockets.get(oldId);
+        if (oldSocket) {
+          oldSocket.data.roomCode = null;
+          oldSocket.leave(room.code);
+          oldSocket.disconnect(true);
+        }
+        rekeyPlayer(room, oldId, socket.id);
+      }
+      socket.data.roomCode = room.code;
+      socket.join(room.code);
+      ack?.({ ok: true, room: publicState(room, socket.id), token: player.token });
+      broadcastState(room);
+      return;
+    }
     if (room.players.size >= 2) return sendError(ack, 'Phòng đã đủ 2 người chơi.');
     const scoreId = normalizePlayerName(playerName);
     if ([...room.players.values()].some((player) => player.scoreId === scoreId)) {
       return sendError(ack, 'Hai người chơi cần có tên khác nhau.');
     }
     clearRoomExpiry(room);
-    room.players.set(socket.id, { name: playerName, scoreId, ready: false, targetId: null, lastChatAt: 0 });
+    room.players.set(socket.id, { name: playerName, scoreId, ready: false, targetId: null, lastChatAt: 0, token: randomUUID() });
     const [playerOne, playerTwo] = [...room.players.values()];
     const matchup = getOrCreateMatchup(playerOne, playerTwo);
     const firstScore = playerOne.scoreId === matchup.player_one_key
@@ -982,7 +1099,7 @@ io.on('connection', (socket) => {
     room.matchHistory = getMatchHistory(matchup.player_one_key, matchup.player_two_key);
     socket.data.roomCode = room.code;
     socket.join(room.code);
-    ack?.({ ok: true, room: publicState(room, socket.id) });
+    ack?.({ ok: true, room: publicState(room, socket.id), token: room.players.get(socket.id).token });
     broadcastState(room);
   });
 
@@ -1153,21 +1270,6 @@ io.on('connection', (socket) => {
     }
     ack?.({ ok: true });
     broadcastState(room);
-  });
-
-  socket.on('draft:skip', (_payload, ack) => {
-    const context = draftRoomFor(socket, ack, ['battle']);
-    if (!context) return;
-    const { room, player, game } = context;
-    game.battle.skipped.add(player.scoreId);
-    if ([...room.players.values()].every((candidate) => game.battle.skipped.has(candidate.scoreId))) {
-      completeSeriesGame(room);
-      ack?.({ ok: true });
-      broadcastState(room);
-      return;
-    }
-    ack?.({ ok: true });
-    socket.emit('room:state', publicState(room, socket.id));
   });
 
   socket.on('room:ready', async (_payload, ack) => {
@@ -1383,7 +1485,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
-    removePlayerFromRoom(socket);
+    holdDisconnectedPlayer(socket);
   });
 });
 
