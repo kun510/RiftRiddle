@@ -19,7 +19,7 @@ const costClass = (cost) => `c${cost}`;
 const BOSS_PATHS = ['/v1/orders', '/v1/users/me', '/v1/auth/refresh', '/healthz', '/v2/invoices', '/v1/catalog?page=3', '/v1/payments/webhook', '/metrics'];
 const BOSS_METHODS = ['GET', 'GET', 'GET', 'POST', 'PUT'];
 
-export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat }) {
+export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeave, sendChat }) {
   const screen = document.querySelector('#tft-screen');
   const view = document.querySelector('#term-view');
   const input = document.querySelector('#term-cmd');
@@ -32,7 +32,8 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     cursor: { row: 1, col: 2 },
     held: null,
     selectedItem: 0,
-    scout: false,
+    detail: false,
+    fight: null,
     boss: false,
     lastEsc: 0,
     messages: [],
@@ -62,6 +63,7 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     socket.timeout(5000).emit('tft:act', action, (error, response) => {
       if (error) { fail('timeout: no response from server'); resolve(null); return; }
       if (!response?.ok) { fail(response?.error ?? 'error'); resolve(null); return; }
+      if (response.room) applyRoom(response.room);
       say(`✔ ${response.message ?? 'ok'}`);
       for (const line of response.extra ?? []) say(`✔ ${line}`);
       resolve(response);
@@ -71,9 +73,9 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
   // ---------- Commands ----------
   const HELP = [
     'keys: 1-5 buy · D roll · F xp · L lock · arrows move cursor · Enter pick up / drop',
-    '      E sell · I cycle item · C equip item · R ready · Tab scout · ` command line · Esc Esc hide',
+    '      E sell · I cycle item · C equip item · R ready · Tab fight details · ` command line · Esc Esc hide',
     'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · pick N',
-    '      ready · scout · say TEXT · rematch · help · exit',
+    '      ready · logs · say TEXT · rematch · help · exit',
   ];
 
   const runCommand = async (line) => {
@@ -85,7 +87,7 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
       case 'help': case '?': HELP.forEach((text) => say(text, 'dim')); return;
       case 'clear': local.messages = []; render(); return;
       case 'exit': case 'quit': onLeave(); return;
-      case 'scout': local.scout = !local.scout; render(); return;
+      case 'logs': case 'scout': local.detail = !local.detail; render(); return;
       case 'say': {
         const text = args.join(' ');
         if (text) sendChat(text);
@@ -177,7 +179,7 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     const tft = room?.tft;
     const key = event.key.toLowerCase();
     if (key === '`' || key === '/' || key === ':') { event.preventDefault(); input.focus(); return; }
-    if (key === 'tab') { event.preventDefault(); local.scout = !local.scout; render(); return; }
+    if (key === 'tab') { event.preventDefault(); local.detail = !local.detail; render(); return; }
     if (key === 'r') { event.preventDefault(); await readyToggle(); return; }
     if (tft?.stage === 'init') {
       if (/^[1-4]$/.test(key)) await act({ type: 'pick', slot: key });
@@ -272,7 +274,7 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     const streak = me.streak > 0 ? `W${me.streak}` : me.streak < 0 ? `L${-me.streak}` : '-';
     const income = me.income ? ` <span class="dim">(+${me.income.base} +${me.income.interest}int +${me.income.streak}str)</span>` : '';
     const head = tft.stage === 'plan'
-      ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  plan ${left}`
+      ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  ready: you ${me.ready ? '<span class="ok">✔</span>' : '✘'}  remote ${opp.ready ? '<span class="ok">✔</span>' : '✘'}`
       : tft.stage === 'combat' ? `stage=${tft.round} <span class="dim">${tft.roundType}</span>  running` : '';
     return `<span class="prompt">$</span> gw status${' '.repeat(26)}${head}
   hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/70</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/70</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
@@ -313,42 +315,66 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     return `  items  ${items.map((id, index) => `<span class="${index === local.selectedItem ? 'cur' : ''}">[${index + 1}] ${esc(getItemName(id))}</span>`).join('  ')}  <span class="dim">(I cycle · C equip)</span>`;
   };
 
-  const logTime = (tft, t) => {
-    const startedLocal = Date.now() - (tft.combat.elapsedMs + (Date.now() - local.receivedAt));
-    return clock(startedLocal + t * 1000);
-  };
-
-  const combatBlock = (tft) => {
+  // Formats every event of the current fight once per state update; the view only reveals them over time.
+  const captureFight = (tft) => {
     const combat = tft.combat;
-    const set = tft.set;
-    const elapsed = combat.elapsedMs + (Date.now() - local.receivedAt);
-    const span = Math.max(combat.duration, combat.events.at(-1)?.t ?? 1, 1);
-    const shown = combat.events.filter((event) => (event.t / span) * combat.playbackMs <= elapsed);
+    const startedLocal = local.receivedAt - combat.elapsedMs;
     const mine = combat.mySide;
     const tag = (side, name) => `${side === mine ? 'worker' : 'remote'}[${esc(name)}]`;
-    const lines = shown.map((event) => {
-      const stamp = `[${logTime(tft, event.t)}]`;
-      if (event.k === 'hit') return `${stamp} INFO  ${tag(event.s, event.a)} → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
-      if (event.k === 'skill') return `${stamp} INFO  ${tag(event.s, event.a)} <span class="gold">skill</span> → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
-      if (event.k === 'kill') return `${stamp} <span class="warn">WARN</span>  ${tag(1 - event.s, event.a)} terminated`;
-      const localPct = mine === 0 ? event.a : event.b;
-      const remotePct = mine === 0 ? event.b : event.a;
-      const localCount = mine === 0 ? event.c : event.d;
-      const remoteCount = mine === 0 ? event.d : event.c;
-      return `${stamp} <span class="dim">DEBUG load local=${localPct}% (${localCount}) remote=${remotePct}% (${remoteCount})</span>`;
+    const lines = combat.events.map((event) => {
+      const stamp = `[${clock(startedLocal + event.t * 1000)}]`;
+      let text;
+      if (event.k === 'hit') text = `${stamp} INFO  ${tag(event.s, event.a)} → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
+      else if (event.k === 'skill') text = `${stamp} INFO  ${tag(event.s, event.a)} <span class="gold">skill</span> → ${tag(1 - event.s, event.b)} dmg=${event.d}`;
+      else if (event.k === 'kill') text = `${stamp} <span class="warn">WARN</span>  ${tag(1 - event.s, event.a)} terminated`;
+      else {
+        const localPct = mine === 0 ? event.a : event.b;
+        const remotePct = mine === 0 ? event.b : event.a;
+        const localCount = mine === 0 ? event.c : event.d;
+        const remoteCount = mine === 0 ? event.d : event.c;
+        text = `${stamp} <span class="dim">DEBUG load local=${localPct}% (${localCount}) remote=${remotePct}% (${remoteCount})</span>`;
+      }
+      return { t: event.t, kill: event.k === 'kill', killedSide: event.k === 'kill' ? 1 - event.s : null, text };
     });
+    const span = Math.max(combat.duration, combat.events.at(-1)?.t ?? 1, 1);
     const lineup = (side) => combat.lineup[side].map((unit) => esc(unit.name)).join(', ') || '—';
-    const header = `<span class="prompt">$</span> gw run job=${tft.round} ${tft.roundType === 'pve' ? 'target=workers' : 'target=remote'}\n  local : ${lineup(mine)}\n  remote: ${lineup(1 - mine)}`;
-    let footer = '';
-    if (elapsed >= combat.playbackMs) {
-      const winner = combat.winner;
-      footer = winner === null
-        ? '\n<span class="warn">≈ job finished: draw</span>'
-        : winner === mine
-          ? `\n<span class="ok">✔ job completed: local survivors=${combat.survivors[mine]}</span>`
-          : `\n<span class="err">✘ job failed: remote survivors=${combat.survivors[1 - mine]}</span>`;
+    local.fight = {
+      round: tft.round, type: tft.roundType, lines, span, mine, playbackMs: combat.playbackMs,
+      startedLocal, winner: combat.winner, survivors: combat.survivors,
+      total: [combat.lineup[mine].length, combat.lineup[1 - mine].length],
+      localTeam: lineup(mine), remoteTeam: lineup(1 - mine),
+    };
+  };
+
+  const fightResult = (fight) => (fight.winner === null
+    ? '<span class="warn">≈ job finished: draw</span>'
+    : fight.winner === fight.mine
+      ? `<span class="ok">✔ job completed: local survivors=${fight.survivors[fight.mine]}</span>`
+      : `<span class="err">✘ job failed: remote survivors=${fight.survivors[1 - fight.mine]}</span>`);
+
+  const fightHeader = (fight) => `<span class="prompt">$</span> gw run job=${fight.round} ${fight.type === 'pve' ? 'target=workers' : 'target=remote'}\n  local : ${fight.localTeam}\n  remote: ${fight.remoteTeam}`;
+
+  const combatBlock = (tft) => {
+    const fight = local.fight;
+    if (!fight) return '<span class="dim">starting job…</span>';
+    const elapsed = Date.now() - fight.startedLocal;
+    const done = elapsed >= fight.playbackMs;
+    const shown = fight.lines.filter((line) => (line.t / fight.span) * fight.playbackMs <= elapsed);
+    if (local.detail) {
+      return `${fightHeader(fight)}\n${shown.slice(-40).map((line) => line.text).join('\n')}${done ? `\n${fightResult(fight)}` : ''}\n\n<span class="dim">[Tab] hide details</span>`;
     }
-    return `${header}\n${lines.slice(-14).join('\n')}${footer}`;
+    const lostLocal = shown.filter((line) => line.kill && line.killedSide === fight.mine).length;
+    const lostRemote = shown.filter((line) => line.kill && line.killedSide !== fight.mine).length;
+    const ratio = Math.min(1, elapsed / fight.playbackMs);
+    const filled = Math.round(ratio * 24);
+    const bar = `${'█'.repeat(filled)}${'░'.repeat(24 - filled)}`;
+    return `${fightHeader(fight)}\n  [${bar}] ${Math.round(ratio * 100)}%   local alive ${fight.total[0] - lostLocal}/${fight.total[0]} · remote alive ${fight.total[1] - lostRemote}/${fight.total[1]}${done ? `\n${fightResult(fight)}` : ''}\n\n<span class="dim">[Tab] show job details</span>`;
+  };
+
+  const lastFightBlock = () => {
+    const fight = local.fight;
+    if (!fight) return '<span class="prompt">$</span> gw logs --last\n  <span class="dim">(no previous job)</span>\n\n<span class="dim">[Tab] back</span>';
+    return `<span class="prompt">$</span> gw logs --last\n${fightHeader(fight)}\n${fight.lines.slice(-40).map((line) => line.text).join('\n')}\n${fightResult(fight)}\n\n<span class="dim">[Tab] back</span>`;
   };
 
   const messagesBlock = () => (local.messages.length
@@ -398,12 +424,10 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
     else if (!tft) body = '<span class="dim">loading…</span>';
     else if (tft.stage === 'init') body = initBlock(tft);
     else if (tft.stage === 'combat') body = `${statusBlock(tft, room)}\n\n${combatBlock(tft)}`;
-    else if (local.scout && tft.opponent) {
-      const opp = tft.opponent;
-      body = `<span class="prompt">$</span> gw remote inspect ${esc(opp.name)} <span class="dim">(read-only · Tab to close)</span>\n  hp: ${opp.hp}   lvl: ${opp.level}   streak: ${opp.streak}\n\n  board\n${boardBlock(opp, tft.set, false)}\n\n  traits  ${traitLine(opp.traits)}`;
-    } else {
+    else if (local.detail && tft.stage === 'plan') body = lastFightBlock();
+    else {
       const cursorUnit = unitAt(cellAt(local.cursor));
-      body = `${summaryLine(tft)}${statusBlock(tft, room)}\n\n  board${local.held ? `  <span class="warn">holding ${esc(local.held)} → Enter on target</span>` : ''}\n${boardBlock(tft.me, tft.set, true)}\n${detailLine(cursorUnit, tft.set)}\n  traits  ${traitLine(tft.me.traits)}\n${itemsLine(tft)}\n\n${shopBlock(tft)}`;
+      body = `${summaryLine(tft)}${statusBlock(tft, room)}\n  <span class="dim">fight starts when both players press R · [Tab] last job log</span>\n\n  board${local.held ? `  <span class="warn">holding ${esc(local.held)} → Enter on target</span>` : ''}\n${boardBlock(tft.me, tft.set, true)}\n${detailLine(cursorUnit, tft.set)}\n  traits  ${traitLine(tft.me.traits)}\n${itemsLine(tft)}\n\n${shopBlock(tft)}`;
     }
     view.innerHTML = `${header(room)}${body}${messagesBlock()}${chatBlock(room)}`;
   }
@@ -444,6 +468,7 @@ export function createTerminal({ socket, getRoom, getItemName, onLeave, sendChat
       local.selectedItem = Math.min(local.selectedItem, limit);
       if (local.held && !unitAt(local.held)) local.held = null;
     }
+    if (tft?.stage === 'combat' && tft.combat) captureFight(tft);
     show();
     render();
   }
