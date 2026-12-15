@@ -369,3 +369,17 @@ h1 em { color: var(--accent-bright); font-style: normal; }
 .term-screen .held { background: #d2992255; outline: 1px dashed #d29922; }
 .term-input { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 8px; padding: 10px 22px; background: #0d1117; border-top: 1px solid #21262d; }
 .term-input input { flex: 1; border: 0; outline: 0; background: transparent; color: #c9d1d9; font: inherit; caret-color: #3fb950; }
+
+/* ---- Guess dock: search bar fixed at the bottom centre of the screen ---- */
+.guess-dock { position: fixed; left: 50%; bottom: 22px; z-index: 20; width: min(760px, calc(100vw - 32px)); transform: translateX(-50%); padding: 0; border: 1px solid #d64545; border-radius: 14px; background: #0d1219; box-shadow: 0 10px 40px rgba(0, 0, 0, .55), 0 0 0 1px rgba(214, 69, 69, .18); }
+.guess-dock .champion-picker { flex: none; }
+.guess-dock .dock-input { padding: 17px 20px; border: 0; border-radius: 14px 14px 0 0; background: transparent; font-size: 15px; box-shadow: none; }
+.guess-dock .dock-input:focus { box-shadow: none; }
+.guess-dock .dock-bar { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-top: 1px solid #263039; }
+.guess-dock .dock-hint { margin-right: auto; color: #62717d; font-size: 11px; }
+.guess-dock .hint-button { margin: 0; padding: 7px 12px; border-radius: 99px; font-size: 11px; }
+.guess-dock .dock-send { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #e5484d; color: #fff; font-size: 18px; font-weight: 700; cursor: pointer; }
+.guess-dock .dock-send:disabled { background: #5a2a2e; color: #a58b8d; cursor: not-allowed; }
+.guess-dock .champion-suggestions { top: auto; bottom: calc(100% + 8px); max-height: min(310px, 45vh); }
+.dock-spacer { height: 120px; }
+@media (max-width: 640px) { .guess-dock { bottom: 12px; } .guess-dock .dock-hint { display: none; } }
