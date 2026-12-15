@@ -1,7 +1,7 @@
 // Computer opponents for every game mode. Pure decision functions: the server feeds them the room
 // state and performs the returned action through the normal socket handlers, so a bot plays by
 // exactly the same rules (and validation) as a person.
-import { BENCH_CELLS, BENCH_SIZE, CELLS, boardUnits, roundInfo } from './tft.js';
+import { BENCH_CELLS, BENCH_SIZE, CELLS, boardCap, boardUnits, isSpecialItem, itemSlots, roundInfo } from './tft.js';
 
 export const BOT_LEVELS = {
   easy: { label: 'Gà', think: [4500, 9500], act: [1400, 3000] },
@@ -124,13 +124,15 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   const taken = new Set(player.units.map((unit) => unit.pos));
   const board = boardUnits(player);
   const bench = player.units.filter((unit) => BENCH_CELLS.includes(unit.pos));
-  const boardSlots = player.level - board.length;
+  const boardSlots = boardCap(player) - board.length;
   const hasSpace = boardSlots > 0 || BENCH_CELLS.some((cell) => !taken.has(cell));
   const shop = player.shop.map((id, index) => ({ id, slot: index + 1 })).filter((entry) => entry.id);
   const cost = (id) => set.units[id].cost;
 
-  const gearIndex = player.items.findIndex((item) => item !== 'dup') + 1;
+  const gearIndex = player.items.findIndex((item) => !isSpecialItem(item)) + 1;
   const dupIndex = player.items.indexOf('dup') + 1;
+  const shovelIndex = player.items.indexOf('shovel') + 1;
+  if (shovelIndex) return { type: 'item', item: shovelIndex };
   const copyBest = () => {
     const best = [...player.units].sort((first, second) => cost(second.id) * second.star - cost(first.id) * first.star)[0];
     return best ? { type: 'item', item: dupIndex, target: best.pos } : null;
@@ -139,19 +141,30 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   if (level === 'easy') {
     if (dupIndex && hasSpace && rand() < 0.5) return copyBest();
     if (gearIndex && rand() < 0.35) {
-      const open = player.units.filter((unit) => unit.items.length < 3);
+      const open = player.units.filter((unit) => unit.items.length < itemSlots(unit));
       if (open.length) return { type: 'item', item: gearIndex, target: pickOne(open, rand).pos };
     }
     const affordable = shop.filter((entry) => cost(entry.id) <= player.gold);
     if (affordable.length && hasSpace && rand() < 0.7) return { type: 'buy', slot: pickOne(affordable, rand).slot };
-    if (player.gold >= 20 && player.level < 8 && rand() < 0.15) return { type: 'xp' };
+    if (player.gold >= 20 && player.level < 9 && rand() < 0.15) return { type: 'xp' };
     return null;
   }
 
   // equip every item on the units that matter most
   if (dupIndex && hasSpace) return copyBest();
+  const panIndex = player.items.indexOf('pan') + 1;
+  if (panIndex) {
+    const full = player.units.find((unit) => !unit.pans && unit.items.length >= 3);
+    if (full) return { type: 'item', item: panIndex, target: full.pos };
+  }
+  const emblemIndex = player.items.findIndex((item) => String(item).startsWith('emb:')) + 1;
+  if (emblemIndex) {
+    const trait = player.items[emblemIndex - 1].slice(4);
+    const host = boardUnits(player).find((unit) => unit.items.length < itemSlots(unit) && !(set.units[unit.id].traits.includes(trait)) && !unit.items.includes(player.items[emblemIndex - 1]));
+    if (host) return { type: 'item', item: emblemIndex, target: host.pos };
+  }
   if (gearIndex) {
-    const open = player.units.filter((unit) => unit.items.length < 3)
+    const open = player.units.filter((unit) => unit.items.length < itemSlots(unit))
       .sort((first, second) => (CELLS.includes(second.pos) ? 1 : 0) - (CELLS.includes(first.pos) ? 1 : 0)
         || cost(second.id) - cost(first.id) || first.items.length - second.items.length);
     if (open.length) return { type: 'item', item: gearIndex, target: open[0].pos };
@@ -189,7 +202,7 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
     .sort((first, second) => second.score - first.score);
   if (wanted.length) return { type: 'buy', slot: wanted[0].slot };
 
-  const targetLevel = level === 'hard' ? Math.min(8, 3 + Math.floor(tft.round / 3)) : Math.min(8, 2 + Math.floor(tft.round / 4));
+  const targetLevel = level === 'hard' ? Math.min(9, 3 + Math.floor(tft.round / 3)) : Math.min(9, 2 + Math.floor(tft.round / 4));
   if (player.level < targetLevel && player.gold - 4 >= reserve && stage >= (level === 'hard' ? 1 : 2)) return { type: 'xp' };
   if (level === 'hard' && player.gold - 2 >= reserve + 10 && (memo.rerolls ?? 0) < 3 && player.level >= 4) {
     memo.rerolls = (memo.rerolls ?? 0) + 1;

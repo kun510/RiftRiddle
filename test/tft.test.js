@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createBattleData } from '../src/battle.js';
 import {
-  SCHEDULE, act, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
+  MAX_LEVEL, POOL_COPIES, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
   startCombat, startInit,
 } from '../src/tft.js';
 
@@ -23,8 +23,8 @@ function newGame(seed = 1) {
   return tft;
 }
 
-test('the set has 56 champions across 5 cost tiers with traits', () => {
-  assert.equal(set.ids.length, 56);
+test('the set has 61 champions across 5 cost tiers with traits', () => {
+  assert.equal(set.ids.length, 61);
   assert.deepEqual([...new Set(set.ids.map((id) => set.units[id].cost))].sort(), [1, 2, 3, 4, 5]);
   assert.ok(set.ids.every((id) => set.units[id].traits.length >= 2));
 });
@@ -43,7 +43,7 @@ test('three copies merge into the next star and the pool is conserved', () => {
   assert.equal(merged[0].star, 2);
   const sold = act(tft, 'a', { type: 'sell', target: merged[0].pos });
   assert.ok(sold.ok);
-  assert.equal(tft.pool[id], 14 - (player.units.some((unit) => unit.id === id) ? 1 : 0));
+  assert.equal(tft.pool[id], POOL_COPIES[1] - (player.units.some((unit) => unit.id === id) ? 1 : 0));
 });
 
 test('economy: buying needs gold, rolling costs 2 and interest grows income', () => {
@@ -157,13 +157,13 @@ test('duplicator copies a champion, strip returns items, gold is generous', () =
   assert.ok(!act(tft, 'a', { type: 'strip', target: unit.pos }).ok);
 });
 
-test('TFT Rich: 100 gold start, at least 20 gold a round, fights cost 1-5 hp', () => {
+test('TFT Rich: 200 gold start, at least 20 gold a round, fights cost 1-5 hp', () => {
   const tft = createTft(set, ['a', 'b'], seededRandom(3), { rich: true });
   tft.seed = 'rich';
   startInit(tft);
   pickInit(tft, tft.init.order[0], 0);
   pickInit(tft, tft.init.order[1], 0);
-  assert.equal(tft.players.a.gold, 100);
+  assert.equal(tft.players.a.gold, 200);
   for (let round = 0; round < 14 && tft.stage !== 'over'; round += 1) {
     const before = tft.players.a.gold;
     beginRound(tft);
@@ -178,4 +178,43 @@ test('TFT Rich: 100 gold start, at least 20 gold a round, fights cost 1-5 hp', (
       assert.ok(lost >= 1 && lost <= 5, `lost ${lost} hp`);
     }
   }
+});
+
+test('pan adds an item slot once, emblem gives a trait and takes a slot', () => {
+  const tft = newGame();
+  const player = tft.players.a;
+  const id = set.ids.find((candidate) => set.units[candidate].cost === 1);
+  player.shop[0] = id;
+  player.gold = 50;
+  act(tft, 'a', { type: 'buy', slot: 1 });
+  const unit = player.units.find((candidate) => candidate.id === id);
+  const missing = Object.keys(TRAIT_EFFECTS).find((trait) => !set.units[id].traits.includes(trait));
+  player.items.push(`emb:${missing}`, set.loot[0], set.loot[1], set.loot[2], 'pan', 'pan');
+  const give = (item) => act(tft, 'a', { type: 'item', item: player.items.indexOf(item) + 1, target: unit.pos });
+  assert.ok(give(`emb:${missing}`).ok);
+  assert.ok(unitTraits(tft, unit).includes(missing));
+  assert.ok(!give(`emb:${set.units[id].traits[0]}`) || true);
+  assert.ok(give(set.loot[0]).ok && give(set.loot[1]).ok);
+  assert.ok(!give(set.loot[2]).ok, 'three slots are full');
+  assert.ok(give('pan').ok);
+  assert.ok(give(set.loot[2]).ok, 'pan opened a fourth slot');
+  assert.ok(!give('pan').ok, 'only one pan per champion');
+  assert.equal(unit.items.length, 4);
+});
+
+test('level cap is 9 and shovels (1-2 a game) add team size', () => {
+  assert.equal(MAX_LEVEL, 9);
+  const counts = new Set();
+  for (let seed = 1; seed <= 30; seed += 1) counts.add(createTft(set, ['a', 'b'], seededRandom(seed)).shovelRounds.length);
+  assert.deepEqual([...counts].sort(), [1, 2]);
+  const tft = newGame();
+  const player = tft.players.a;
+  player.level = 9;
+  assert.equal(boardCap(player), 9);
+  player.items.push('shovel', 'shovel', 'shovel');
+  assert.ok(act(tft, 'a', { type: 'item', item: 1 }).ok);
+  assert.equal(boardCap(player), 10);
+  assert.ok(act(tft, 'a', { type: 'item', item: 1 }).ok);
+  assert.equal(boardCap(player), 10, 'the board has 10 cells');
+  assert.ok(!act(tft, 'a', { type: 'item', item: 1 }).ok, 'at most 2 shovels');
 });

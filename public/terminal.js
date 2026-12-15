@@ -20,7 +20,13 @@ const BOSS_PATHS = ['/v1/orders', '/v1/users/me', '/v1/auth/refresh', '/healthz'
 const BOSS_METHODS = ['GET', 'GET', 'GET', 'POST', 'PUT'];
 
 export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseItemName, onLeave, sendChat }) {
-  const getItemName = (id) => (id === 'dup' ? 'Nhân bản tướng' : baseItemName(id));
+  const getItemName = (id) => {
+    if (id === 'dup') return 'Nhân bản tướng';
+    if (id === 'shovel') return 'Xẻng (+1 đội hình)';
+    if (id === 'pan') return 'Chảo (+1 ô đồ)';
+    if (String(id).startsWith('emb:')) return `Ấn ${String(id).slice(4)}`;
+    return baseItemName(id);
+  };
   const screen = document.querySelector('#tft-screen');
   const view = document.querySelector('#term-view');
   const input = document.querySelector('#term-cmd');
@@ -299,7 +305,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
   const detailLine = (unit, set) => {
     if (!unit) return '<span class="dim">  (empty cell)</span>';
     const info = set[unit.id];
-    const items = unit.items.map((id) => getItemName(id)).join(', ') || 'no items';
+    const items = `${unit.items.map((id) => getItemName(id)).join(', ') || 'no items'}${unit.pans ? ` [${3 + unit.pans} slots]` : ''}`;
     return `  <span class="${costClass(info.c)}">${esc(info.n)} ${unit.star}</span> <span class="dim">${esc(info.t.join(' · '))} · ${esc(items)}</span>`;
   };
 
@@ -313,7 +319,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
       ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  ready: you ${me.ready ? '<span class="ok">✔</span>' : '✘'}  remote ${opp.ready ? '<span class="ok">✔</span>' : '✘'}`
       : tft.stage === 'combat' ? `stage=${tft.round} <span class="dim">${tft.roundType}</span>  running` : '';
     return `<span class="prompt">$</span> gw status${' '.repeat(26)}${head}
-  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/${me.maxHp ?? 70}</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/${opp.maxHp ?? 70}</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
+  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/${me.maxHp ?? 70}</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/${opp.maxHp ?? 70}</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}<span class="dim"> team ${me.units.filter((unit) => /^[ab]/.test(unit.pos)).length}/${me.cap ?? me.level}</span>${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
   };
 
   const summaryLine = (tft) => {

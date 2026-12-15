@@ -4,13 +4,13 @@ import { championState, combatProfile } from './battle.js';
 
 export const MAX_HP = 70;
 export const BENCH_SIZE = 9;
-export const MAX_LEVEL = 8;
+export const MAX_LEVEL = 9;
 export const MAX_ITEMS_PER_UNIT = 3;
 export const REROLL_COST = 2;
 export const XP_COST = 4;
 export const XP_PER_BUY = 4;
 export const AUTO_XP = 2;
-export const POOL_COPIES = { 1: 14, 2: 12, 3: 10, 4: 7, 5: 5 };
+export const POOL_COPIES = { 1: 30, 2: 25, 3: 18, 4: 10, 5: 9 };
 export const SHOP_ODDS = {
   1: [100, 0, 0, 0, 0],
   2: [100, 0, 0, 0, 0],
@@ -18,15 +18,22 @@ export const SHOP_ODDS = {
   4: [55, 30, 15, 0, 0],
   5: [45, 33, 20, 2, 0],
   6: [30, 40, 25, 5, 0],
-  7: [19, 30, 35, 15, 1],
-  8: [15, 20, 35, 25, 5],
+  7: [16, 30, 43, 10, 1],
+  8: [15, 20, 32, 30, 3],
+  9: [9, 15, 30, 32, 14],
 };
 // XP needed to leave a level.
-export const XP_TO_NEXT = { 2: 2, 3: 6, 4: 10, 5: 16, 6: 24, 7: 32 };
+export const XP_TO_NEXT = { 2: 2, 3: 6, 4: 10, 5: 16, 6: 24, 7: 32, 8: 48 };
 export const START_GOLD = 10;
-// TFT Rich: 100 starting gold, at least 20 gold every round, and fights only cost 1-5 health (35 hp pool).
-export const RICH = { startGold: 100, minIncome: 20, maxHp: 35, minDamage: 1, maxDamage: 5 };
+// TFT Rich: 200 starting gold, at least 20 gold every round, and fights only cost 1-5 health (35 hp pool).
+export const RICH = { startGold: 200, minIncome: 20, maxHp: 35, minDamage: 1, maxDamage: 5 };
 export const DUPLICATOR = 'dup'; // special loot: copies a champion
+export const SHOVEL = 'shovel'; // special loot: +1 team size (board slot), 1-2 per game
+export const boardCap = (player) => Math.min(CELLS.length, player.level + (player.shovels ?? 0));
+export const PAN = 'pan'; // special loot: +1 item slot on a champion (once per champion)
+export const EMBLEM = 'emb:'; // special loot 'emb:<Trait>': gives the champion that trait, uses an item slot
+export const itemSlots = (unit) => MAX_ITEMS_PER_UNIT + (unit.pans ?? 0);
+export const isSpecialItem = (id) => id === DUPLICATOR || id === PAN || id === SHOVEL || String(id).startsWith(EMBLEM);
 export const ROWS = ['a', 'b']; // a = front line, b = back line
 export const COLUMNS = 5;
 export const CELLS = ROWS.flatMap((row) => Array.from({ length: COLUMNS }, (_, index) => `${row}${index + 1}`));
@@ -111,7 +118,9 @@ export function createTft(set, scoreIds, rand = Math.random, options = {}) {
       streak: 0, ready: false, nextUid: 1, last: null,
     };
   }
-  return { set, pool, players, rich, scoreIds: [...scoreIds], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
+  // 1-2 shovel drops per game, from the later-than-first PvE rounds (the same rounds for both players).
+  const shovelRounds = [1, 2, 8, 14].sort(() => rand() - 0.5).slice(0, rand() < 0.5 ? 1 : 2);
+  return { set, pool, players, rich, shovelRounds, scoreIds: [...scoreIds], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
 }
 
 export const roundInfo = (round) => SCHEDULE[round] ?? { id: `5-${round - SCHEDULE.length + 1}`, type: 'pvp', plan: 20, suddenDeath: round - SCHEDULE.length + 1 };
@@ -158,7 +167,7 @@ function freeCell(player, preferred) {
   const taken = new Set(player.units.map((unit) => unit.pos));
   if (preferred && !taken.has(preferred)) return preferred;
   const boardCount = player.units.filter((unit) => CELLS.includes(unit.pos)).length;
-  if (boardCount < player.level) {
+  if (boardCount < boardCap(player)) {
     const cell = ['b3', 'b2', 'b4', 'b1', 'b5', 'a3', 'a2', 'a4', 'a1', 'a5'].find((candidate) => !taken.has(candidate));
     if (cell) return cell;
   }
@@ -254,8 +263,12 @@ function mergeAll(tft, player) {
         const rest = group.filter((unit) => unit !== keep).slice(0, 2);
         for (const unit of rest) {
           for (const item of unit.items) {
-            if (keep.items.length < MAX_ITEMS_PER_UNIT) keep.items.push(item);
+            if (keep.items.length < itemSlots(keep)) keep.items.push(item);
             else player.items.push(item);
+          }
+          if (unit.pans) {
+            if (!keep.pans) keep.pans = 1;
+            else player.items.push(PAN);
           }
           player.units.splice(player.units.indexOf(unit), 1);
         }
@@ -322,6 +335,7 @@ export function act(tft, scoreId, action) {
       player.gold += value;
       tft.pool[unit.id] += 3 ** (unit.star - 1);
       player.items.push(...unit.items);
+      if (unit.pans) player.items.push(PAN);
       player.units.splice(player.units.indexOf(unit), 1);
       return { ok: true, message: `sold ${tft.set.units[unit.id].name} (+${value})` };
     }
@@ -332,8 +346,8 @@ export function act(tft, scoreId, action) {
       const unit = findUnit(player, from);
       if (!unit) return fail('Ô nguồn đang trống.');
       const other = findUnit(player, to);
-      if (!CELLS.includes(unit.pos) && CELLS.includes(to) && !other && boardUnits(player).length + 1 > player.level) {
-        return fail(`Chỉ được đặt tối đa ${player.level} tướng trên bàn.`);
+      if (!CELLS.includes(unit.pos) && CELLS.includes(to) && !other && boardUnits(player).length + 1 > boardCap(player)) {
+        return fail(`Chỉ được đặt tối đa ${boardCap(player)} tướng trên bàn.`);
       }
       if (other) other.pos = unit.pos;
       unit.pos = to;
@@ -343,6 +357,12 @@ export function act(tft, scoreId, action) {
       const index = Number(action.item) - 1;
       const itemId = player.items[index];
       if (!itemId) return fail('Không có trang bị này.');
+      if (itemId === SHOVEL) {
+        if ((player.shovels ?? 0) >= 2) return fail('Đã dùng tối đa 2 xẻng.');
+        player.shovels = (player.shovels ?? 0) + 1;
+        player.items.splice(index, 1);
+        return { ok: true, message: `shovel: team size ${boardCap(player)}` };
+      }
       const unit = findUnit(player, action.target);
       if (!unit) return fail('Không có tướng ở vị trí này.');
       if (itemId === DUPLICATOR) {
@@ -354,7 +374,14 @@ export function act(tft, scoreId, action) {
         const merged = mergeAll(tft, player);
         return { ok: true, message: `duplicated ${tft.set.units[unit.id].name}${merged.length ? ` · ${merged.join(' ')}` : ''}` };
       }
-      if (unit.items.length >= MAX_ITEMS_PER_UNIT) return fail('Tướng đã đủ 3 trang bị.');
+      if (itemId === PAN) {
+        if (unit.pans) return fail('Tướng này đã có chảo rồi.');
+        unit.pans = 1;
+        player.items.splice(index, 1);
+        return { ok: true, message: `pan → ${tft.set.units[unit.id].name}: ${itemSlots(unit)} item slots` };
+      }
+      if (itemId.startsWith(EMBLEM) && unitTraits(tft, unit).includes(itemId.slice(EMBLEM.length))) return fail('Tướng này đã có hệ đó rồi.');
+      if (unit.items.length >= itemSlots(unit)) return fail(`Tướng đã đủ ${itemSlots(unit)} trang bị.`);
       unit.items.push(itemId);
       player.items.splice(index, 1);
       return { ok: true, message: `equipped ${itemId} → ${tft.set.units[unit.id].name}` };
@@ -380,14 +407,14 @@ export function act(tft, scoreId, action) {
 export function autoArrange(player) {
   const taken = () => new Set(player.units.map((unit) => unit.pos));
   const board = boardUnits(player);
-  while (board.length > player.level) {
+  while (board.length > boardCap(player)) {
     const unit = board.pop();
     const cell = BENCH_CELLS.find((candidate) => !taken().has(candidate));
     if (!cell) break;
     unit.pos = cell;
   }
   for (const unit of player.units.filter((candidate) => BENCH_CELLS.includes(candidate.pos))) {
-    if (boardUnits(player).length >= player.level) break;
+    if (boardUnits(player).length >= boardCap(player)) break;
     const cell = ['b3', 'b2', 'b4', 'b1', 'b5', 'a3', 'a2', 'a4', 'a1', 'a5'].find((candidate) => !taken().has(candidate));
     if (cell) unit.pos = cell;
   }
@@ -401,10 +428,15 @@ export function traitCounts(tft, player) {
   for (const unit of boardUnits(player)) {
     if (seen.has(unit.id)) continue;
     seen.add(unit.id);
-    for (const trait of tft.set.units[unit.id].traits) counts[trait] = (counts[trait] ?? 0) + 1;
+    for (const trait of unitTraits(tft, unit)) counts[trait] = (counts[trait] ?? 0) + 1;
   }
   return counts;
 }
+
+export const unitTraits = (tft, unit) => [...new Set([
+  ...tft.set.units[unit.id].traits,
+  ...unit.items.filter((item) => String(item).startsWith(EMBLEM)).map((item) => String(item).slice(EMBLEM.length)),
+])];
 
 export function activeTraits(tft, player) {
   return Object.entries(traitCounts(tft, player))
@@ -436,13 +468,13 @@ function effectsFor(tft, player) {
 
 function fighterFrom(tft, data, player, unit, sideIndex, bonuses) {
   const info = tft.set.units[unit.id];
-  const items = unit.items.map(String);
+  const items = unit.items.map(String).filter((item) => !isSpecialItem(item));
   const gold = 500 + items.reduce((sum, id) => sum + (data.itemsById.get(id)?.cost ?? 0), 0);
   const state = championState(data, { championId: unit.id, lane: 'mid', items }, STAR_LEVEL[unit.star], gold);
   const profile = combatProfile(state, { ...DUMMY });
   const mods = { hp: 0, dmg: 0, spell: 0, spellRate: 0, resist: 0, pen: 0 };
   for (const [name, bonus] of Object.entries(bonuses)) {
-    if (bonus.scope === 'members' && !info.traits.includes(name)) continue;
+    if (bonus.scope === 'members' && !unitTraits(tft, unit).includes(name)) continue;
     for (const [key, value] of Object.entries(bonus.eff)) mods[key] += value;
   }
   const power = STAR_POWER[unit.star] * COST_POWER[info.cost];
@@ -610,8 +642,16 @@ export function startCombat(tft, data) {
   return tft.combat;
 }
 
-const DUPLICATOR_CHANCE = 0.22;
-const lootDrop = (tft) => (tft.rand() < DUPLICATOR_CHANCE ? DUPLICATOR : pickOne(tft.set.loot, tft.rand));
+const DUPLICATOR_CHANCE = 0.18;
+const PAN_CHANCE = 0.05;
+const EMBLEM_CHANCE = 0.1;
+const lootDrop = (tft) => {
+  const roll = tft.rand();
+  if (roll < PAN_CHANCE) return PAN;
+  if (roll < PAN_CHANCE + EMBLEM_CHANCE) return `${EMBLEM}${pickOne(Object.keys(TRAIT_EFFECTS), tft.rand)}`;
+  if (roll < PAN_CHANCE + EMBLEM_CHANCE + DUPLICATOR_CHANCE) return DUPLICATOR;
+  return pickOne(tft.set.loot, tft.rand);
+};
 
 // Applies the stored result: damage, streaks, loot. Returns a summary and sets tft.over when someone dies.
 export function finishCombat(tft) {
@@ -623,13 +663,13 @@ export function finishCombat(tft) {
   if (info.type === 'pve') {
     if (result.winner === 0) {
       for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = lootDrop(tft);
+        const item = count === 0 && tft.shovelRounds.includes(tft.round) ? SHOVEL : lootDrop(tft);
         first.items.push(item);
         summary.loot.push(item);
         (summary.lootBy[firstId] ??= []).push(item);
       }
       for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = lootDrop(tft);
+        const item = count === 0 && tft.shovelRounds.includes(tft.round) ? SHOVEL : lootDrop(tft);
         second.items.push(item);
         (summary.lootBy[secondId] ??= []).push(item);
       }
@@ -665,8 +705,8 @@ export function finishCombat(tft) {
 export function publicPlayer(tft, scoreId, full) {
   const player = tft.players[scoreId];
   const base = {
-    hp: player.hp, maxHp: player.maxHp, level: player.level, streak: player.streak, ready: player.ready,
-    units: player.units.map((unit) => ({ uid: unit.uid, id: unit.id, star: unit.star, items: unit.items, pos: unit.pos })),
+    hp: player.hp, maxHp: player.maxHp, level: player.level, cap: boardCap(player), shovels: player.shovels ?? 0, streak: player.streak, ready: player.ready,
+    units: player.units.map((unit) => ({ uid: unit.uid, id: unit.id, star: unit.star, items: unit.items, pans: unit.pans ?? 0, pos: unit.pos })),
     traits: activeTraits(tft, player),
   };
   if (!full) return base;
