@@ -361,14 +361,10 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName, onLeav
     const done = elapsed >= fight.playbackMs;
     const shown = fight.lines.filter((line) => (line.t / fight.span) * fight.playbackMs <= elapsed);
     if (local.detail) {
-      return `${fightHeader(fight)}\n${shown.slice(-40).map((line) => line.text).join('\n')}${done ? `\n${fightResult(fight)}` : ''}\n\n<span class="dim">[Tab] hide details</span>`;
+      return `${fightHeader(fight)}\n${shown.slice(-40).map((line) => line.text).join('\n')}${done ? `\n${fightResult(fight)}` : ''}\n\n<span class="dim">[Tab] ẩn chi tiết</span>`;
     }
-    const lostLocal = shown.filter((line) => line.kill && line.killedSide === fight.mine).length;
-    const lostRemote = shown.filter((line) => line.kill && line.killedSide !== fight.mine).length;
-    const ratio = Math.min(1, elapsed / fight.playbackMs);
-    const filled = Math.round(ratio * 24);
-    const bar = `${'█'.repeat(filled)}${'░'.repeat(24 - filled)}`;
-    return `${fightHeader(fight)}\n  [${bar}] ${Math.round(ratio * 100)}%   local alive ${fight.total[0] - lostLocal}/${fight.total[0]} · remote alive ${fight.total[1] - lostRemote}/${fight.total[1]}${done ? `\n${fightResult(fight)}` : ''}\n\n<span class="dim">[Tab] show job details</span>`;
+    const status = done ? fightResult(fight) : '  <span class="warn">Đang chiến đấu…</span>';
+    return `${fightHeader(fight)}\n${status}\n\n<span class="dim">[Tab] xem chi tiết trận đấu</span>`;
   };
 
   const lastFightBlock = () => {

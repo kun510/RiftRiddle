@@ -438,14 +438,26 @@ function fighterFrom(tft, data, player, unit, sideIndex, bonuses) {
   };
 }
 
+// Easy first jobs so even a bare two-unit board clears them; later jobs grow with the stage.
+const PVE_TABLE = [
+  { count: 1, hp: 450, auto: 24, armor: 20 },
+  { count: 2, hp: 420, auto: 24, armor: 20 },
+  { count: 2, hp: 560, auto: 30, armor: 22 },
+  { count: 3, hp: 1100, auto: 58, armor: 35 },
+  { count: 4, hp: 1800, auto: 90, armor: 48 },
+];
+
 function monsterTeam(round, pveIndex) {
-  const scale = 1 + pveIndex * 0.7;
-  const count = Math.min(6, 2 + Math.floor(pveIndex / 1.5));
-  return Array.from({ length: count }, (_, index) => ({
+  const row = PVE_TABLE[pveIndex] ?? (() => {
+    const extra = pveIndex - PVE_TABLE.length + 1;
+    const last = PVE_TABLE.at(-1);
+    return { count: Math.min(6, last.count + extra), hp: last.hp * (1 + 0.5 * extra), auto: last.auto * (1 + 0.4 * extra), armor: last.armor + 8 * extra };
+  })();
+  return Array.from({ length: row.count }, (_, index) => ({
     id: 'monster', side: 1, name: ['Krug', 'Gromp', 'Raptor', 'Wolf', 'Murk', 'Scuttle'][index % 6],
     pos: `${index < 3 ? 'a' : 'b'}${(index % 3) + 2}`, row: index < 3 ? 'a' : 'b', col: (index % 3) + 2,
-    hp: 650 * scale, maxHp: 650 * scale, armor: 25 + pveIndex * 6, mr: 25 + pveIndex * 6,
-    auto: 38 * scale, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
+    hp: row.hp, maxHp: row.hp, armor: row.armor, mr: row.armor,
+    auto: row.auto, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
   }));
 }
 

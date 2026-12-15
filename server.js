@@ -12,6 +12,10 @@ import {
   createBattleData, recommendBuild, recommendRunes, runePage, simulateAram, simulateGame, validateBuild, validateRunes,
 } from './src/battle.js';
 import {
+  actionDelay, botName, chooseAramReroll, chooseDraft, chooseGuess, chooseLoadout, chooseTftAction, chooseTftInit,
+  isBotLevel, thinkDelay,
+} from './src/bot.js';
+import {
   act as tftAct, beginRound as tftBeginRoundState, buildSet, createTft, finishCombat as tftFinishCombat, initPicker,
   pickInit, publicPlayer as tftPublicPlayer, roundInfo as tftRoundInfo, startCombat as tftStartCombat, startInit,
 } from './src/tft.js';
@@ -308,6 +312,7 @@ function publicState(room, selfId) {
     name: player.name,
     ready: player.ready,
     isSelf: id === selfId,
+    isBot: id === room.bot?.id,
     disconnected: Boolean(player.disconnected),
     score: room.scores.get(player.scoreId).score,
     ownChampion:
@@ -408,6 +413,8 @@ function resetMatch(room) {
   }
 }
 
+const hasHuman = (room) => [...room.players.keys()].some((id) => id !== room.bot?.id);
+
 function removePlayerFromRoom(socket) {
   const roomCode = socket.data.roomCode;
   const room = rooms.get(roomCode);
@@ -418,7 +425,7 @@ function removePlayerFromRoom(socket) {
   if (leaving?.graceTimer) clearTimeout(leaving.graceTimer);
   room.players.delete(socket.id);
   socket.leave(room.code);
-  if (room.players.size === 0) {
+  if (room.players.size === 0 || !hasHuman(room)) {
     clearRoomExpiry(room);
     rooms.delete(roomCode);
     return;
@@ -441,7 +448,7 @@ function removePlayerById(room, id) {
   const roomCode = room.code;
   if (player.graceTimer) clearTimeout(player.graceTimer);
   room.players.delete(id);
-  if (room.players.size === 0) {
+  if (room.players.size === 0 || !hasHuman(room)) {
     clearRoomExpiry(room);
     rooms.delete(roomCode);
     return;
@@ -1166,13 +1173,14 @@ function draftRoomFor(socket, ack, phase) {
   return { room, player, game: room.series.current };
 }
 
-io.on('connection', (socket) => {
-  socket.on('room:create', ({ name, timerSeconds = 0, gameMode = 'classic' } = {}, ack) => {
+const registerSocket = (socket) => {
+  socket.on('room:create', ({ name, timerSeconds = 0, gameMode = 'classic', vsBot = null } = {}, ack) => {
     if (socket.data.roomCode) return sendError(ack, 'Bạn đang ở trong một phòng.');
     const playerName = cleanName(name);
     if (!playerName) return sendError(ack, 'Hãy nhập tên hiển thị của bạn.');
     if (!timerDurations.has(timerSeconds)) return sendError(ack, 'Thời gian mỗi lượt không hợp lệ.');
     if (!gameModes.has(gameMode)) return sendError(ack, 'Chế độ chơi không hợp lệ.');
+    if (vsBot && !isBotLevel(vsBot)) return sendError(ack, 'Độ khó của máy không hợp lệ.');
 
     const scoreId = normalizePlayerName(playerName);
     const room = {
@@ -1208,6 +1216,7 @@ io.on('connection', (socket) => {
     rooms.set(room.code, room);
     socket.data.roomCode = room.code;
     socket.join(room.code);
+    if (vsBot) addBot(room, vsBot);
     ack?.({ ok: true, room: publicState(room, socket.id), token: room.players.get(socket.id).token });
   });
 
@@ -1676,7 +1685,166 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     holdDisconnectedPlayer(socket);
   });
-});
+};
+
+io.on('connection', registerSocket);
+
+// ---------- Computer opponent ----------
+
+// The bot owns a stand-in socket wired to the very same handlers, so everything it does goes
+// through the normal validation and broadcasts. It never touches the network.
+function addBot(room, level) {
+  const handlers = new Map();
+  const socket = {
+    id: `bot-${randomUUID()}`,
+    data: { roomCode: null },
+    join() {}, leave() {}, emit() {}, disconnect() {},
+    on: (event, handler) => handlers.set(event, handler),
+  };
+  registerSocket(socket);
+  handlers.get('room:join')({ name: botName(level), code: room.code }, () => {});
+  const rand = () => randomInt(1_000_000_000) / 1_000_000_000;
+  room.bot = { id: socket.id, level, handlers, rand, nextAt: Date.now() + 1500, busy: false, memo: {}, memoRound: null, loadoutGame: null };
+  room.bot.timer = setInterval(() => botTick(room), 600);
+  room.bot.timer.unref?.();
+}
+
+const championPower = (id) => {
+  const ratings = battleData.champions[id]?.ratings ?? {};
+  const sum = (ratings.damage ?? 2) * 1.2 + (ratings.toughness ?? 2) + (ratings.control ?? 2) * 0.8 + (ratings.mobility ?? 2) * 0.6 + (ratings.utility ?? 2) * 0.6;
+  return sum * (battleData.balance?.[id] ?? 1);
+};
+
+async function botTick(room) {
+  const bot = room.bot;
+  if (!bot || rooms.get(room.code) !== room) {
+    if (bot) clearInterval(bot.timer);
+    return;
+  }
+  if (bot.busy || Date.now() < bot.nextAt || room.players.size !== 2 || !room.players.has(bot.id)) return;
+  bot.busy = true;
+  try {
+    const kind = await botAct(room, bot);
+    if (kind) bot.nextAt = Date.now() + (kind === 'think' ? thinkDelay(bot.level, bot.rand) : actionDelay(bot.level, bot.rand));
+  } catch (error) {
+    console.error(`Máy gặp lỗi trong phòng ${room.code}:`, error);
+    bot.nextAt = Date.now() + 5000;
+  } finally {
+    bot.busy = false;
+  }
+}
+
+async function botAct(room, bot) {
+  const me = room.players.get(bot.id);
+  const call = (event, payload) => new Promise((resolve) => bot.handlers.get(event)(payload, resolve));
+  const { level, rand } = bot;
+
+  if (room.phase === 'lobby') {
+    if (me.ready || room.starting) return false;
+    if (room.gameMode === 'classic' && !me.targetId) {
+      await call('room:choose', { championId: champions[randomInt(champions.length)].id });
+      return 'act';
+    }
+    await call('room:ready');
+    return 'act';
+  }
+
+  if (room.phase === 'playing') {
+    if (room.turnPlayerId !== bot.id || room.pendingGuessId || room.pendingHintId) return false;
+    const guessed = new Set(room.log.filter((entry) => entry.championId).map((entry) => entry.championId));
+    const candidates = champions.map((champion) => champion.id).filter((id) => !guessed.has(id));
+    const clueMode = room.gameMode === 'classic' || room.gameMode === 'random';
+    const entries = clueMode
+      ? room.log.filter((entry) => entry.championId && entry.clues?.length && (room.gameMode !== 'classic' || entry.playerId === bot.id))
+      : [];
+    const championId = chooseGuess({
+      level, mode: room.gameMode, candidates, rand, entries,
+      metaOf: (id) => championMetadataById.get(id),
+      buildClues,
+      targetId: room.sharedTargetId,
+      wrongGuesses: room.log.filter((entry) => entry.championId && !entry.isCorrect).length,
+      revealed: room.revealedEmojiCount,
+    });
+    if (!championId) return false;
+    await call('room:guess', { championId });
+    return 'think';
+  }
+
+  const game = room.series?.current;
+  if (room.phase === 'drafting' && game) {
+    if (room.turnPlayerId !== bot.id) return false;
+    const step = currentStep(game.draft);
+    const unavailable = unavailableChampions(game.draft, room.series.games);
+    const championId = chooseDraft({
+      level, action: step.action, rand, power: championPower,
+      available: champions.map((champion) => champion.id).filter((id) => !unavailable.has(id)),
+      ownPicks: game.draft.picks[step.side],
+      positionsOf: (id) => championMetadataById.get(id)?.positions ?? [],
+    });
+    await call('draft:select', { championId });
+    return 'think';
+  }
+
+  if (room.phase === 'aramPick' && game?.aram) {
+    if (me.ready) return false;
+    const slot = chooseAramReroll({
+      level, roll: game.aram.rolls[me.scoreId], rerollsLeft: game.aram.rerolls[me.scoreId], power: championPower,
+    });
+    if (slot !== null) {
+      await call('aram:reroll', { slot });
+      return 'act';
+    }
+    await call('draft:ready');
+    return 'act';
+  }
+
+  if (room.phase === 'loadout' && game) {
+    if (bot.loadoutGame !== game.number) {
+      bot.loadoutGame = game.number;
+      const picks = game.draft.picks[sideOf(game, me.scoreId)];
+      const payload = chooseLoadout({ level, picks, loadout: game.loadouts[me.scoreId], items: battleData.items, rand });
+      if (payload) {
+        await call('draft:loadout', payload);
+        return 'act';
+      }
+    }
+    if (!me.ready) {
+      await call('draft:ready');
+      return 'think';
+    }
+    return false;
+  }
+
+  if (room.phase === 'intermission') {
+    if (me.ready) return false;
+    await call('draft:ready');
+    return 'act';
+  }
+
+  if (room.phase === 'tft' && room.tft) {
+    const tft = room.tft;
+    if (tft.stage === 'init') {
+      if (initPicker(tft) !== me.scoreId) return false;
+      await call('tft:act', { type: 'pick', slot: chooseTftInit(tft, level, rand) });
+      return 'think';
+    }
+    if (tft.stage !== 'plan') return false;
+    if (bot.memoRound !== tft.round) {
+      bot.memoRound = tft.round;
+      bot.memo = {};
+    }
+    if (tft.players[me.scoreId].ready) return false;
+    const action = chooseTftAction(tft, me.scoreId, level, rand, bot.memo);
+    if (action) {
+      const result = await call('tft:act', action);
+      if (!result?.ok) bot.memo.actions = (bot.memo.actions ?? 0) + 5;
+      return 'act';
+    }
+    await call('tft:act', { type: 'ready' });
+    return 'think';
+  }
+  return false;
+}
 
 async function loadChampions() {
   const catalogue = JSON.parse(await readFile(new URL('./data/champions.json', import.meta.url), 'utf8'));

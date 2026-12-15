@@ -172,6 +172,7 @@ document.querySelector('#create-room').addEventListener('click', () => {
     name: getName(),
     timerSeconds,
     gameMode: gameModeInput.value,
+    vsBot: document.querySelector('#bot-level')?.value || null,
   }, ({ room, token }) => { enterRoom(room); saveSession(room, getName(), token); });
 });
 
