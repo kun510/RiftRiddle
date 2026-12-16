@@ -16,7 +16,7 @@ import {
   isBotLevel, thinkDelay,
 } from './src/bot.js';
 import {
-  act as tftAct, beginRound as tftBeginRoundState, buildSet, createTft, finishCombat as tftFinishCombat, initPicker,
+  act as tftAct, beginRound as tftBeginRoundState, aliveIds, buildSet, createTft, finishCombat as tftFinishCombat, forfeit as tftForfeit, initPicker, MAX_LOBBY, opponentOf,
   pickInit, publicPlayer as tftPublicPlayer, roundInfo as tftRoundInfo, startCombat as tftStartCombat, startInit,
 } from './src/tft.js';
 import {
@@ -32,6 +32,9 @@ const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const timerDurations = new Set([0, 15, 30, 45, 60, 90, 120]);
 const gameModes = new Set(['classic', 'random', 'emoji', 'splash', 'ability', 'draft', 'aram', 'tft', 'tftrich']);
 const isTftMode = (mode) => mode === 'tft' || mode === 'tftrich';
+const maxPlayers = (room) => (room.gameMode === 'tftrich' ? MAX_LOBBY : 2);
+// TFT Rich is a lobby of 2 to 8; every other mode is a duel.
+const enoughPlayers = (room) => (room.gameMode === 'tftrich' ? room.players.size >= 2 : room.players.size === 2);
 const teamModes = new Set(['draft', 'aram']);
 const ARAM_REROLLS = 2;
 // Each game plays out in 7–10 real minutes: short stomps at 7, long games at 10. Tests can set a
@@ -313,7 +316,7 @@ function publicState(room, selfId) {
     name: player.name,
     ready: player.ready,
     isSelf: id === selfId,
-    isBot: id === room.bot?.id,
+    isBot: room.bots.has(id),
     disconnected: Boolean(player.disconnected),
     score: room.scores.get(player.scoreId).score,
     ownChampion:
@@ -414,7 +417,20 @@ function resetMatch(room) {
   }
 }
 
-const hasHuman = (room) => [...room.players.keys()].some((id) => id !== room.bot?.id);
+const hasHuman = (room) => [...room.players.keys()].some((id) => !room.bots.has(id));
+
+// Takes a player who is already gone out of a running TFT Rich game without stopping it for the others.
+function continueWithout(room, leaving) {
+  if (room.gameMode !== 'tftrich' || room.phase !== 'tft' || !room.tft || !leaving) return false;
+  const tft = room.tft;
+  const stage = tft.stage;
+  tftForfeit(tft, leaving.scoreId);
+  if (tft.stage === 'over') tftFinish(room);
+  else if (stage === 'init' && tft.init.turn >= tft.init.order.length) tftBeginRound(room);
+  else if (stage === 'plan' && aliveIds(tft).every((scoreId) => tft.players[scoreId].ready)) tftEndPlan(room);
+  broadcastState(room);
+  return true;
+}
 
 function removePlayerFromRoom(socket) {
   const roomCode = socket.data.roomCode;
@@ -428,9 +444,11 @@ function removePlayerFromRoom(socket) {
   socket.leave(room.code);
   if (room.players.size === 0 || !hasHuman(room)) {
     clearRoomExpiry(room);
+    clearTftTimer(room);
     rooms.delete(roomCode);
     return;
   }
+  if (continueWithout(room, leaving)) return;
 
   clearRoomExpiry(room);
   resetMatch(room);
@@ -451,9 +469,11 @@ function removePlayerById(room, id) {
   room.players.delete(id);
   if (room.players.size === 0 || !hasHuman(room)) {
     clearRoomExpiry(room);
+    clearTftTimer(room);
     rooms.delete(roomCode);
     return;
   }
+  if (continueWithout(room, player)) return;
   clearRoomExpiry(room);
   resetMatch(room);
   broadcastState(room);
@@ -491,6 +511,15 @@ function rekeyPlayer(room, oldId, newId) {
   if (room.winnerId === oldId) room.winnerId = newId;
   for (const entry of room.log) if (entry.playerId === oldId) entry.playerId = newId;
   for (const message of room.chatMessages) if (message.playerId === oldId) message.playerId = newId;
+}
+
+// Loads the head-to-head record of the two players of a duel.
+function syncMatchup(room) {
+  const [playerOne, playerTwo] = [...room.players.values()];
+  const matchup = getOrCreateMatchup(playerOne, playerTwo);
+  const scoreOf = (player) => (player.scoreId === matchup.player_one_key ? matchup.player_one_score : matchup.player_two_score);
+  for (const player of [playerOne, playerTwo]) room.scores.set(player.scoreId, { id: player.scoreId, name: player.name, score: scoreOf(player) });
+  room.matchHistory = getMatchHistory(matchup.player_one_key, matchup.player_two_key);
 }
 
 function sendError(ack, message) {
@@ -791,13 +820,16 @@ function tftFinish(room) {
   const winnerScoreId = tft.over.winner;
   const winnerId = socketIdForScoreId(room, winnerScoreId);
   const winner = room.players.get(winnerId);
-  if (winner) {
+  if (winner && room.players.size === 2) {
     try {
       recordMatch(room, winner, 'TFT 1v1');
     } catch (error) {
       console.error(`Không lưu được điểm TFT trong phòng ${room.code}:`, error);
     }
     room.nextStarterScoreId = winnerScoreId;
+  } else if (winner) {
+    const score = room.scores.get(winnerScoreId);
+    if (score) score.score += 1;
   }
   room.phase = 'finished';
   room.winnerId = winnerId;
@@ -806,17 +838,23 @@ function tftFinish(room) {
 function publicTft(room, selfId) {
   const tft = room.tft;
   const self = room.players.get(selfId);
-  const mySide = tft.scoreIds.indexOf(self?.scoreId);
-  const opponentScoreId = tft.scoreIds.find((scoreId) => scoreId !== self?.scoreId);
+  const alive = aliveIds(tft);
+  // the board shown as "remote": this round's opponent, or any other living player when there is none
+  const facing = self ? opponentOf(tft, self.scoreId) : null;
+  const opponentScoreId = facing?.scoreId ?? alive.find((scoreId) => scoreId !== self?.scoreId)
+    ?? tft.scoreIds.find((scoreId) => scoreId !== self?.scoreId);
   const info = tft.round >= 0 ? tftRoundInfo(tft.round) : null;
-  const summary = tft.lastSummary && {
-    round: tft.lastSummary.round,
-    type: tft.lastSummary.type,
-    result: tft.lastSummary.winner === null ? 'draw' : tft.lastSummary.type === 'pve' || tft.lastSummary.winner === mySide ? 'win' : 'loss',
-    myDamage: tft.lastSummary.damage[self?.scoreId] ?? 0,
-    opponentDamage: tft.lastSummary.damage[opponentScoreId] ?? 0,
-    loot: tft.lastSummary.lootBy?.[self?.scoreId] ?? [],
+  const last = tft.lastSummary;
+  const summary = last && {
+    round: last.round,
+    type: last.type,
+    result: last.outcome[self?.scoreId] ?? 'draw',
+    myDamage: last.damage[self?.scoreId] ?? 0,
+    opponentDamage: last.dealt[self?.scoreId] ?? 0,
+    loot: last.lootBy[self?.scoreId] ?? [],
+    eliminated: last.eliminated.map((scoreId) => playerNameForScoreId(room, scoreId)),
   };
+  const botNames = new Set([...room.bots.keys()].map((id) => room.players.get(id)?.scoreId));
   const state = {
     stage: tft.stage,
     round: info?.id ?? null,
@@ -827,7 +865,14 @@ function publicTft(room, selfId) {
     serverNow: Date.now(),
     set: Object.fromEntries(Object.values(tft.set.units).map((unit) => [unit.id, { n: unit.name, c: unit.cost, t: unit.traits }])),
     me: self ? tftPublicPlayer(tft, self.scoreId, true) : null,
-    opponent: opponentScoreId ? { ...tftPublicPlayer(tft, opponentScoreId, false), name: playerNameForScoreId(room, opponentScoreId) } : null,
+    opponent: opponentScoreId ? { ...tftPublicPlayer(tft, opponentScoreId, false), name: playerNameForScoreId(room, opponentScoreId), ghost: Boolean(facing?.ghost) } : null,
+    // living players by health, then the eliminated in finishing order
+    standings: [...alive].sort((first, second) => tft.players[second].hp - tft.players[first].hp)
+      .concat(tft.placements.filter((scoreId) => !alive.includes(scoreId)))
+      .map((scoreId) => ({
+        name: playerNameForScoreId(room, scoreId), hp: tft.players[scoreId].hp, level: tft.players[scoreId].level, out: tft.players[scoreId].out,
+        ready: tft.players[scoreId].ready, isSelf: scoreId === self?.scoreId, isBot: botNames.has(scoreId),
+      })),
     summary,
     pool: tft.pool,
   };
@@ -839,20 +884,19 @@ function publicTft(room, selfId) {
     };
   }
   if (tft.stage === 'combat' && tft.combat) {
-    const { playbackMs, startedAt, boards } = tft.combat;
-    // PvE: every player watches their own fight against the monsters, always from side 0.
-    const own = tft.combat.pve?.[self?.scoreId];
-    const { result, lineup } = own ?? tft.combat;
+    const { playbackMs, startedAt, fights } = tft.combat;
+    // everyone watches their own fight; the eliminated spectate the first one
+    const fight = fights[self?.scoreId] ?? Object.values(fights)[0];
+    const { result, lineup, side } = fight;
     state.combat = {
       elapsedMs: Date.now() - startedAt,
       playbackMs,
-      mySide: own ? 0 : mySide,
+      mySide: side,
       events: result.events,
       duration: result.duration,
       survivors: result.survivors,
       winner: result.winner,
       lineup,
-      boards,
     };
   }
   return state;
@@ -1216,6 +1260,7 @@ const registerSocket = (socket) => {
       battleTimer: null,
       tft: null,
       tftTimer: null,
+      bots: new Map(),
     };
     rooms.set(room.code, room);
     socket.data.roomCode = room.code;
@@ -1251,24 +1296,16 @@ const registerSocket = (socket) => {
       broadcastState(room);
       return;
     }
-    if (room.players.size >= 2) return sendError(ack, 'Phòng đã đủ 2 người chơi.');
+    if (room.players.size >= maxPlayers(room)) return sendError(ack, `Phòng đã đủ ${maxPlayers(room)} người chơi.`);
+    if (room.gameMode === 'tftrich' && room.phase === 'tft') return sendError(ack, 'Ván đang diễn ra, hãy đợi ván sau.');
     const scoreId = normalizePlayerName(playerName);
     if ([...room.players.values()].some((player) => player.scoreId === scoreId)) {
       return sendError(ack, 'Hai người chơi cần có tên khác nhau.');
     }
     clearRoomExpiry(room);
     room.players.set(socket.id, { name: playerName, scoreId, ready: false, targetId: null, lastChatAt: 0, token: randomUUID() });
-    const [playerOne, playerTwo] = [...room.players.values()];
-    const matchup = getOrCreateMatchup(playerOne, playerTwo);
-    const firstScore = playerOne.scoreId === matchup.player_one_key
-      ? matchup.player_one_score
-      : matchup.player_two_score;
-    const secondScore = playerTwo.scoreId === matchup.player_two_key
-      ? matchup.player_two_score
-      : matchup.player_one_score;
-    room.scores.set(playerOne.scoreId, { id: playerOne.scoreId, name: playerOne.name, score: firstScore });
-    room.scores.set(playerTwo.scoreId, { id: playerTwo.scoreId, name: playerTwo.name, score: secondScore });
-    room.matchHistory = getMatchHistory(matchup.player_one_key, matchup.player_two_key);
+    room.scores.set(scoreId, { id: scoreId, name: playerName, score: 0 });
+    if (room.players.size === 2) syncMatchup(room);
     socket.data.roomCode = room.code;
     socket.join(room.code);
     ack?.({ ok: true, room: publicState(room, socket.id), token: room.players.get(socket.id).token });
@@ -1283,9 +1320,11 @@ const registerSocket = (socket) => {
     }
     if (!gameModes.has(gameMode)) return sendError(ack, 'Chế độ chơi không hợp lệ.');
     if (room.gameMode === gameMode) return ack?.({ ok: true });
+    if (gameMode !== 'tftrich' && room.players.size > 2) return sendError(ack, 'Phòng đang có hơn 2 người, chỉ chơi được TFT Rich.');
 
     room.gameMode = gameMode;
     resetMatch(room);
+    if (room.players.size === 2) syncMatchup(room);
     ack?.({ ok: true });
     broadcastState(room);
   });
@@ -1449,10 +1488,12 @@ const registerSocket = (socket) => {
     const player = room?.players.get(socket.id);
     if (!room || !player || room.phase !== 'lobby') return sendError(ack, 'Phòng không ở trạng thái chờ.');
     if (room.starting) return sendError(ack, 'Đang chuẩn bị ván đấu. Hãy chờ một chút.');
-    if (room.players.size !== 2) return sendError(ack, 'Đang chờ người chơi thứ hai.');
+    if (!enoughPlayers(room)) return sendError(ack, 'Đang chờ người chơi thứ hai.');
     if (isTftMode(room.gameMode)) {
       player.ready = !player.ready;
-      if ([...room.players.values()].every((candidate) => candidate.ready)) tftStart(room);
+      // bots are always ready in a TFT Rich lobby: the game starts when every human is
+      const readyNow = [...room.players.entries()].every(([id, candidate]) => candidate.ready || (room.gameMode === 'tftrich' && room.bots.has(id)));
+      if (readyNow) tftStart(room);
       ack?.({ ok: true });
       broadcastState(room);
       return;
@@ -1661,7 +1702,7 @@ const registerSocket = (socket) => {
     } else {
       result = tftAct(tft, player.scoreId, action);
       if (result.ok && action?.type === 'ready'
-        && tft.scoreIds.every((scoreId) => tft.players[scoreId].ready) && room.players.size === 2) {
+        && aliveIds(tft).every((scoreId) => tft.players[scoreId].ready) && enoughPlayers(room)) {
         tftEndPlan(room);
       }
     }
@@ -1671,9 +1712,34 @@ const registerSocket = (socket) => {
     broadcastState(room, socket.id);
   });
 
+  socket.on('room:bot:add', ({ level } = {}, ack) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room?.players.has(socket.id)) return sendError(ack, 'Bạn không ở trong phòng.');
+    if (room.gameMode !== 'tftrich') return sendError(ack, 'Chỉ TFT Rich mới thêm được nhiều máy.');
+    if (room.phase !== 'lobby') return sendError(ack, 'Chỉ thêm máy khi phòng đang chờ.');
+    if (!isBotLevel(level)) return sendError(ack, 'Độ khó của máy không hợp lệ (easy, normal, hard).');
+    if (room.players.size >= MAX_LOBBY) return sendError(ack, `Phòng đã đủ ${MAX_LOBBY} người chơi.`);
+    addBot(room, level);
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
+  socket.on('room:bot:remove', (_payload, ack) => {
+    const room = rooms.get(socket.data.roomCode);
+    if (!room?.players.has(socket.id)) return sendError(ack, 'Bạn không ở trong phòng.');
+    if (room.phase !== 'lobby') return sendError(ack, 'Chỉ bỏ máy khi phòng đang chờ.');
+    const id = [...room.bots.keys()].at(-1);
+    if (!id) return sendError(ack, 'Phòng không có máy.');
+    clearInterval(room.bots.get(id).timer);
+    room.bots.delete(id);
+    room.players.delete(id);
+    ack?.({ ok: true });
+    broadcastState(room);
+  });
+
   socket.on('room:rematch', (_payload, ack) => {
     const room = rooms.get(socket.data.roomCode);
-    if (!room || room.players.size !== 2) return sendError(ack, 'Cần có đủ hai người để chơi lại.');
+    if (!room || !enoughPlayers(room)) return sendError(ack, 'Cần có đủ hai người để chơi lại.');
     resetMatch(room);
     ack?.({ ok: true });
     broadcastState(room);
@@ -1706,11 +1772,18 @@ function addBot(room, level) {
     on: (event, handler) => handlers.set(event, handler),
   };
   registerSocket(socket);
-  handlers.get('room:join')({ name: botName(level), code: room.code }, () => {});
+  const taken = new Set([...room.players.values()].map((player) => player.scoreId));
+  let name = botName(level);
+  for (let index = 2; taken.has(normalizePlayerName(name)); index += 1) name = `${botName(level)} ${index}`;
+  // registered before joining so the room already knows this player is a bot
+  const bot = { id: socket.id, level, handlers, nextAt: Date.now() + 1500, busy: false, memo: {}, memoRound: null, loadoutGame: null };
+  room.bots.set(socket.id, bot);
+  handlers.get('room:join')({ name, code: room.code }, () => {});
+  if (!room.players.has(socket.id)) return void room.bots.delete(socket.id);
   const rand = () => randomInt(1_000_000_000) / 1_000_000_000;
-  room.bot = { id: socket.id, level, handlers, rand, nextAt: Date.now() + 1500, busy: false, memo: {}, memoRound: null, loadoutGame: null };
-  room.bot.timer = setInterval(() => botTick(room), 600);
-  room.bot.timer.unref?.();
+  bot.rand = rand;
+  bot.timer = setInterval(() => botTick(room, bot), 600);
+  bot.timer.unref?.();
 }
 
 const championPower = (id) => {
@@ -1719,13 +1792,12 @@ const championPower = (id) => {
   return sum * (battleData.balance?.[id] ?? 1);
 };
 
-async function botTick(room) {
-  const bot = room.bot;
-  if (!bot || rooms.get(room.code) !== room) {
-    if (bot) clearInterval(bot.timer);
+async function botTick(room, bot) {
+  if (rooms.get(room.code) !== room || !room.players.has(bot.id)) {
+    clearInterval(bot.timer);
     return;
   }
-  if (bot.busy || Date.now() < bot.nextAt || room.players.size !== 2 || !room.players.has(bot.id)) return;
+  if (bot.busy || Date.now() < bot.nextAt || !enoughPlayers(room)) return;
   bot.busy = true;
   try {
     const kind = await botAct(room, bot);
@@ -1744,7 +1816,7 @@ async function botAct(room, bot) {
   const { level, rand } = bot;
 
   if (room.phase === 'lobby') {
-    if (me.ready || room.starting) return false;
+    if (me.ready || room.starting || room.gameMode === 'tftrich') return false;
     if (room.gameMode === 'classic' && !me.targetId) {
       await call('room:choose', { championId: champions[randomInt(champions.length)].id });
       return 'act';
@@ -1832,7 +1904,7 @@ async function botAct(room, bot) {
       await call('tft:act', { type: 'pick', slot: chooseTftInit(tft, level, rand) });
       return 'think';
     }
-    if (tft.stage !== 'plan') return false;
+    if (tft.stage !== 'plan' || tft.players[me.scoreId].out) return false;
     if (bot.memoRound !== tft.round) {
       bot.memoRound = tft.round;
       bot.memo = {};

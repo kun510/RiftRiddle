@@ -112,32 +112,92 @@ const pickOne = (list, rand) => list[Math.floor(rand() * list.length)];
 
 // ---------- State ----------
 
+// TFT Rich lobbies: the hp pool grows with the number of players.
+export const MAX_LOBBY = 8;
+export const richHp = (count) => (count >= 7 ? 50 : count >= 5 ? 40 : RICH.maxHp);
+
 export function createTft(set, scoreIds, rand = Math.random, options = {}) {
   const rich = Boolean(options.rich);
   const pool = Object.fromEntries(set.ids.map((id) => [id, POOL_COPIES[set.units[id].cost]]));
   const players = {};
   for (const scoreId of scoreIds) {
     players[scoreId] = {
-      hp: rich ? RICH.maxHp : MAX_HP, maxHp: rich ? RICH.maxHp : MAX_HP, gold: rich ? RICH.startGold : START_GOLD, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
-      streak: 0, ready: false, nextUid: 1, last: null,
+      hp: rich ? richHp(scoreIds.length) : MAX_HP, maxHp: rich ? richHp(scoreIds.length) : MAX_HP, gold: rich ? RICH.startGold : START_GOLD, xp: 0, level: 2, shop: Array(5).fill(null), locked: false, units: [], items: [],
+      streak: 0, ready: false, nextUid: 1, last: null, out: false, met: [],
     };
   }
-  return { set, pool, players, rich, scoreIds: [...scoreIds], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
+  return { set, pool, players, rich, scoreIds: [...scoreIds], pairs: [], placements: [], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
 }
 
 export const roundInfo = (round) => SCHEDULE[round] ?? { id: `5-${round - SCHEDULE.length + 1}`, type: 'pvp', plan: 20, suddenDeath: round - SCHEDULE.length + 1 };
+
+export const aliveIds = (tft) => tft.scoreIds.filter((scoreId) => !tft.players[scoreId].out);
+
+const shuffled = (list, rand) => {
+  const copy = [...list];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const other = Math.floor(rand() * (index + 1));
+    [copy[index], copy[other]] = [copy[other], copy[index]];
+  }
+  return copy;
+};
+
+// How many recent opponents to avoid: 4 in a full lobby, narrowing as players drop, none for the last three.
+export const avoidWindow = (alive) => Math.min(4, Math.max(0, alive - 3));
+
+// Pairs the living players. With an odd number, one of them fights a ghost: a copy of another board whose
+// owner neither gains nor loses anything from that fight.
+export function makePairs(tft) {
+  const alive = aliveIds(tft);
+  const order = (first, second) => (tft.scoreIds.indexOf(first) < tft.scoreIds.indexOf(second) ? [first, second] : [second, first]);
+  for (let window = avoidWindow(alive.length); window >= 0; window -= 1) {
+    const recent = (first, second) => window > 0 && (tft.players[first].met.slice(-window).includes(second) || tft.players[second].met.slice(-window).includes(first));
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const queue = shuffled(alive, tft.rand);
+      const pairs = [];
+      let ok = true;
+      while (queue.length >= 2 && ok) {
+        const first = queue.shift();
+        const index = queue.findIndex((second) => !recent(first, second));
+        if (index < 0) ok = false;
+        else {
+          const [a, b] = order(first, queue.splice(index, 1)[0]);
+          pairs.push({ a, b, ghost: false });
+        }
+      }
+      if (!ok) continue;
+      if (queue.length) {
+        const others = alive.filter((scoreId) => scoreId !== queue[0]);
+        const fresh = others.filter((scoreId) => !recent(queue[0], scoreId));
+        const pool = fresh.length ? fresh : others;
+        pairs.push({ a: queue[0], b: pool[Math.floor(tft.rand() * pool.length)], ghost: true });
+      }
+      return pairs;
+    }
+  }
+  return [];
+}
+
+export const opponentOf = (tft, scoreId) => {
+  for (const pair of tft.pairs) {
+    if (pair.a === scoreId) return { scoreId: pair.b, ghost: pair.ghost };
+    if (pair.b === scoreId && !pair.ghost) return { scoreId: pair.a, ghost: false };
+  }
+  return null;
+};
 
 export function startInit(tft) {
   const options = [];
   const ones = tft.set.ids.filter((id) => tft.set.units[id].cost === 1);
   const picked = new Set();
-  while (options.length < 4 && picked.size < ones.length) {
+  const count = Math.min(10, Math.max(4, tft.scoreIds.length + 2));
+  while (options.length < count && picked.size < ones.length) {
     const id = pickOne(ones, tft.rand);
     if (picked.has(id)) continue;
     picked.add(id);
     options.push({ id, item: pickOne(tft.set.loot, tft.rand) });
   }
-  const order = tft.rand() < 0.5 ? [...tft.scoreIds] : [...tft.scoreIds].reverse();
+  const order = shuffled(tft.scoreIds, tft.rand);
   tft.init = { options, order, turn: 0 };
 }
 
@@ -153,7 +213,7 @@ export function pickInit(tft, scoreId, index) {
   tft.pool[option.id] -= 1;
   const unit = newUnit(tft, player, option.id, 'b3');
   unit.items.push(option.item);
-  return { ok: true, message: `picked ${tft.set.units[option.id].name} + ${option.item}`, done: tft.init.turn >= 2 };
+  return { ok: true, message: `picked ${tft.set.units[option.id].name} + ${option.item}`, done: tft.init.turn >= tft.init.order.length };
 }
 
 const fail = (error) => ({ ok: false, error });
@@ -208,7 +268,8 @@ export function beginRound(tft) {
   const info = roundInfo(tft.round);
   tft.stage = 'plan';
   tft.combat = null;
-  for (const scoreId of tft.scoreIds) {
+  tft.pairs = info.type === 'pvp' ? makePairs(tft) : [];
+  for (const scoreId of aliveIds(tft)) {
     const player = tft.players[scoreId];
     player.ready = false;
     if (tft.round > 0) {
@@ -267,7 +328,7 @@ export function refreshShop(tft, player) {
 
 // A champion whose last copy was just taken disappears from both shops and is replaced by another one of the same tier.
 function refillDepleted(tft) {
-  for (const scoreId of tft.scoreIds) {
+  for (const scoreId of aliveIds(tft)) {
     const player = tft.players[scoreId];
     player.shop = player.shop.map((id) => (id && tft.pool[id] <= 0 ? rollChampion(tft, tft.set.units[id].cost) : id));
   }
@@ -325,6 +386,7 @@ const findUnit = (player, ref) => {
 export function act(tft, scoreId, action) {
   const player = tft.players[scoreId];
   if (!player) return fail('Không tìm thấy người chơi.');
+  if (player.out) return fail('Bạn đã bị loại.');
   if (tft.stage !== 'plan') return fail('Chỉ thao tác được trong pha chuẩn bị.');
   switch (action?.type) {
     case 'buy': {
@@ -670,26 +732,25 @@ export function pveIndexOf(round) {
   return SCHEDULE.slice(0, round + 1).filter((info) => info.type === 'pve').length - 1;
 }
 
-// Locks both boards and runs the round's fight. Result is stored on tft.combat.
+// Locks every board and runs the round's fights. tft.combat.fights holds what each player watches.
 export function startCombat(tft, data) {
   const info = roundInfo(tft.round);
   tft.stage = 'combat';
-  const [firstId, secondId] = tft.scoreIds;
-  const effects = tft.scoreIds.map((scoreId) => effectsFor(tft, tft.players[scoreId]).bonuses);
+  const alive = aliveIds(tft);
   const build = (scoreId, side) => {
     const player = tft.players[scoreId];
     autoArrange(player);
-    return boardUnits(player).map((unit) => fighterFrom(tft, data, player, unit, side, effects[side]));
+    const effects = effectsFor(tft, player).bonuses;
+    return boardUnits(player).map((unit) => fighterFrom(tft, data, player, unit, side, effects));
   };
   const seed = `${tft.seed ?? 'tft'}:${tft.round}`;
   const lineupOf = (sides) => sides.map((side) => side.map((unit) => ({ name: unit.name, pos: unit.pos })));
-  const boards = [firstId, secondId].map((scoreId) => boardUnits(tft.players[scoreId]).map((unit) => ({ id: unit.id, star: unit.star, pos: unit.pos })));
   const durationOf = (fight) => Math.round(Math.min(16000, Math.max(7000, ((fight.events.at(-1)?.t ?? 5) / 2) * 1000)));
+  const fights = {};
   if (info.type === 'pve') {
     // Each player fights their own monsters. A job is always cleared: if the board still loses, the monsters
     // are softened and the fight replayed.
-    const pve = {};
-    for (const scoreId of tft.scoreIds) {
+    for (const scoreId of alive) {
       let sides;
       let result;
       for (const scale of [1, 0.7, 0.5, 0.35, 0.22, 0.12, 0.06, 0.02]) {
@@ -698,15 +759,21 @@ export function startCombat(tft, data) {
         if (result.winner === 0) break;
       }
       if (result.winner !== 0) result = { ...result, winner: 0, survivors: [Math.max(1, result.survivors[0]), 0] };
-      pve[scoreId] = { result, lineup: lineupOf(sides) };
+      fights[scoreId] = { result, lineup: lineupOf(sides), side: 0 };
     }
-    const playbackMs = Math.max(...tft.scoreIds.map((scoreId) => durationOf(pve[scoreId].result)));
-    tft.combat = { info, result: pve[firstId].result, pve, boards, playbackMs, lineup: pve[firstId].lineup };
   } else {
-    const sides = [build(firstId, 0), build(secondId, 1)];
-    const result = simulateFight(sides, seed);
-    tft.combat = { info, result, boards, playbackMs: durationOf(result), lineup: lineupOf(sides) };
+    if (!tft.pairs.length) tft.pairs = makePairs(tft);
+    tft.pairs.forEach((pair, index) => {
+      const sides = [build(pair.a, 0), build(pair.b, 1)];
+      const result = simulateFight(sides, index ? `${seed}:${index}` : seed);
+      const lineup = lineupOf(sides);
+      fights[pair.a] = { result, lineup, side: 0 };
+      if (!pair.ghost) fights[pair.b] = { result, lineup, side: 1 };
+    });
   }
+  const first = fights[alive[0]];
+  const playbackMs = Math.max(...Object.values(fights).map((fight) => durationOf(fight.result)));
+  tft.combat = { info, fights, result: first.result, lineup: first.lineup, playbackMs };
   return tft.combat;
 }
 
@@ -723,50 +790,98 @@ const lootDrop = (tft, player) => {
   return pickOne(tft.set.loot, tft.rand);
 };
 
-// Applies the stored result: damage, streaks, loot. Returns a summary and sets tft.over when someone dies.
+// A player who leaves mid-game is out at once; the others play on.
+export function forfeit(tft, scoreId) {
+  const player = tft.players[scoreId];
+  if (!player || player.out || tft.stage === 'over') return;
+  for (const unit of player.units) tft.pool[unit.id] += 3 ** (unit.star - 1);
+  Object.assign(player, { out: true, hp: 0, units: [], shop: Array(5).fill(null), ready: false });
+  tft.placements.unshift(scoreId);
+  if (tft.stage === 'init' && tft.init) {
+    const at = tft.init.order.indexOf(scoreId);
+    if (at >= tft.init.turn) tft.init.order.splice(at, 1);
+  }
+  if (tft.stage === 'plan' && tft.pairs.length) tft.pairs = makePairs(tft);
+  const alive = aliveIds(tft);
+  if (alive.length <= 1) {
+    tft.stage = 'over';
+    tft.over = { winner: alive[0] ?? null, loser: scoreId };
+    if (alive[0]) tft.placements.unshift(alive[0]);
+  }
+}
+
+// Applies the stored results: damage, streaks, loot, eliminations. Returns a summary and sets tft.over when
+// only one player is left.
 export function finishCombat(tft) {
   const { info, result } = tft.combat;
-  const [firstId, secondId] = tft.scoreIds;
-  const summary = { round: info.id, type: info.type, winner: result.winner, damage: {}, loot: [], lootBy: {} };
-  const first = tft.players[firstId];
-  const second = tft.players[secondId];
+  const summary = { round: info.id, type: info.type, winner: result.winner, damage: {}, loot: [], lootBy: {}, outcome: {}, dealt: {}, eliminated: [] };
+  const alive = aliveIds(tft);
+  const before = Object.fromEntries(alive.map((scoreId) => [scoreId, tft.players[scoreId].hp]));
+  const overkill = {};
   if (info.type === 'pve') {
-    if (result.winner === 0) {
+    for (const scoreId of alive) {
+      const player = tft.players[scoreId];
+      summary.outcome[scoreId] = 'win';
+      player.last = { winner: true };
       for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = lootDrop(tft, first);
-        first.items.push(item);
-        summary.loot.push(item);
-        (summary.lootBy[firstId] ??= []).push(item);
-      }
-      for (let count = 0; count < (info.loot ?? 1); count += 1) {
-        const item = lootDrop(tft, second);
-        second.items.push(item);
-        (summary.lootBy[secondId] ??= []).push(item);
+        const item = lootDrop(tft, player);
+        player.items.push(item);
+        (summary.lootBy[scoreId] ??= []).push(item);
       }
     }
+    summary.loot = summary.lootBy[alive[0]] ?? [];
     // PvE never costs health.
-  } else if (result.winner === null) {
-    first.streak = 0;
-    second.streak = 0;
   } else {
-    const winnerPlayer = tft.players[tft.scoreIds[result.winner]];
-    const loser = tft.players[tft.scoreIds[1 - result.winner]];
-    const loserId = tft.scoreIds[1 - result.winner];
-    const stage = Number(info.id[0]);
-    const base = info.suddenDeath ? 5 + info.suddenDeath * 3 : stage === 2 ? 2 : stage === 3 ? 3 : 5;
-    let damage = base + result.survivors[result.winner];
-    if (tft.rich) damage = Math.min(RICH.maxDamage, Math.max(RICH.minDamage, Math.ceil(result.survivors[result.winner] / 2)));
-    loser.hp = Math.max(0, loser.hp - damage);
-    summary.damage[loserId] = damage;
-    winnerPlayer.streak = winnerPlayer.streak > 0 ? winnerPlayer.streak + 1 : 1;
-    loser.streak = loser.streak < 0 ? loser.streak - 1 : -1;
+    for (const pair of tft.pairs) {
+      const fight = tft.combat.fights[pair.a].result;
+      const sides = pair.ghost ? [pair.a] : [pair.a, pair.b];
+      for (const [side, scoreId] of sides.entries()) {
+        const player = tft.players[scoreId];
+        if (player.out) continue;
+        const outcome = fight.winner === null ? 'draw' : fight.winner === side ? 'win' : 'loss';
+        summary.outcome[scoreId] = outcome;
+        player.last = { winner: outcome === 'win' ? true : outcome === 'loss' ? false : null };
+        player.met.push(side === 0 ? pair.b : pair.a);
+        if (outcome === 'draw') {
+          player.streak = 0;
+        } else if (outcome === 'win') {
+          player.streak = player.streak > 0 ? player.streak + 1 : 1;
+        } else {
+          const survivors = fight.survivors[1 - side];
+          const stage = Number(info.id[0]);
+          const base = info.suddenDeath ? 5 + info.suddenDeath * 3 : stage === 2 ? 2 : stage === 3 ? 3 : 5;
+          let damage = base + survivors;
+          if (tft.rich) damage = Math.min(RICH.maxDamage, Math.max(RICH.minDamage, Math.ceil(survivors / 2)));
+          overkill[scoreId] = player.hp - damage;
+          player.hp = Math.max(0, player.hp - damage);
+          summary.damage[scoreId] = damage;
+          player.streak = player.streak < 0 ? player.streak - 1 : -1;
+        }
+      }
+    }
+    for (const pair of tft.pairs) {
+      summary.dealt[pair.a] = pair.ghost ? 0 : summary.damage[pair.b] ?? 0;
+      if (!pair.ghost) summary.dealt[pair.b] = summary.damage[pair.a] ?? 0;
+    }
   }
-  first.last = { winner: result.winner === 0 ? true : result.winner === 1 ? false : null };
-  second.last = { winner: result.winner === 1 ? true : result.winner === 0 ? false : null };
-  const dead = tft.scoreIds.filter((scoreId) => tft.players[scoreId].hp <= 0);
-  if (dead.length) {
+  // Eliminations: the lowest goes out first. Their champions return to the shared pool.
+  const dead = alive.filter((scoreId) => tft.players[scoreId].hp <= 0)
+    .sort((first, second) => (overkill[first] ?? before[first]) - (overkill[second] ?? before[second]));
+  const survivors = alive.filter((scoreId) => !dead.includes(scoreId));
+  // if everybody left falls in the same round, the one who fell least far wins
+  const champion = survivors.length ? null : dead.pop();
+  for (const scoreId of dead) {
+    const player = tft.players[scoreId];
+    for (const unit of player.units) tft.pool[unit.id] += 3 ** (unit.star - 1);
+    Object.assign(player, { out: true, units: [], shop: Array(5).fill(null), ready: false });
+    tft.placements.unshift(scoreId);
+    summary.eliminated.push(scoreId);
+  }
+  const left = champion ? [champion] : survivors;
+  if (left.length <= 1) {
     tft.stage = 'over';
-    tft.over = { winner: tft.scoreIds.find((scoreId) => !dead.includes(scoreId)) ?? null, loser: dead[0] };
+    tft.over = { winner: left[0] ?? null, loser: tft.placements[0] ?? null };
+    if (left[0] && tft.placements[0] !== left[0]) tft.placements.unshift(left[0]);
   }
   return summary;
 }
@@ -775,7 +890,7 @@ export function finishCombat(tft) {
 export function publicPlayer(tft, scoreId, full) {
   const player = tft.players[scoreId];
   const base = {
-    hp: player.hp, maxHp: player.maxHp, level: player.level, cap: boardCap(player), rows: hasThirdRow(player) ? 3 : 2, streak: player.streak, ready: player.ready,
+    hp: player.hp, maxHp: player.maxHp, out: player.out, level: player.level, cap: boardCap(player), rows: hasThirdRow(player) ? 3 : 2, streak: player.streak, ready: player.ready,
     units: player.units.map((unit) => ({ uid: unit.uid, id: unit.id, star: unit.star, items: unit.items, pans: unit.pans ?? 0, pos: unit.pos })),
     traits: activeTraits(tft, player),
   };

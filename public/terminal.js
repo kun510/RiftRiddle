@@ -110,7 +110,7 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
   const HELP = [
     'keys: 1-5 buy · D roll · F xp · L lock · arrows move cursor · Enter pick up / drop',
     '      E sell · X select item · C equip item · V strip items · Y copy code · R ready · Tab fight details · ` command line · Esc Esc hide',
-    'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · strip [cell] · copy · pick N',
+    'cmds: buy N · roll · xp · lock · sell [cell] · move A B · item N [cell] · strip [cell] · copy · bot easy|normal|hard · unbot · pick N',
     '      ready · logs · say TEXT · rematch · help · exit',
   ];
 
@@ -131,6 +131,8 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
       }
       case 'rematch': socket.emit('room:rematch', {}, (response) => { if (!response?.ok) fail(response?.error ?? 'error'); }); return;
       case 'ready': case 'r': await readyToggle(); return;
+      case 'bot': botSlot(args[0] ?? 'normal'); return;
+      case 'unbot': botSlot(null); return;
       case 'buy': case 'b': return tft?.stage === 'init' ? act({ type: 'pick', slot: args[0] }) : act({ type: 'buy', slot: args[0] });
       case 'pick': return act({ type: 'pick', slot: args[0] });
       case 'roll': case 'd': return act({ type: 'roll' });
@@ -143,6 +145,12 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
       case 'item': case 'i': return act({ type: 'item', item: args[0], target: args[1] ?? cellAt(local.cursor) });
       default: fail(`command not found: ${command} (try 'help')`);
     }
+  };
+
+  const botSlot = (level) => {
+    const done = (response) => { if (!response?.ok) fail(response?.error ?? 'error'); };
+    if (level) socket.emit('room:bot:add', { level }, done);
+    else socket.emit('room:bot:remove', {}, done);
   };
 
   const readyToggle = async () => {
@@ -223,8 +231,9 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     if (key === 'tab') { event.preventDefault(); local.detail = !local.detail; render(); return; }
     if (key === 'r') { event.preventDefault(); await readyToggle(); return; }
     if (key === 'y') { event.preventDefault(); await copyCode(); return; }
+    if (room?.phase === 'lobby' && isLobbyMode(room) && /^[0-3]$/.test(key)) { botSlot(key === '0' ? null : ['easy', 'normal', 'hard'][Number(key) - 1]); return; }
     if (tft?.stage === 'init') {
-      if (/^[1-4]$/.test(key)) await act({ type: 'pick', slot: key });
+      if (/^[0-9]$/.test(key)) await act({ type: 'pick', slot: key === '0' ? 10 : key });
       return;
     }
     if (room?.phase !== 'tft' || tft?.stage !== 'plan') return;
@@ -317,10 +326,10 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     const streak = me.streak > 0 ? `W${me.streak}` : me.streak < 0 ? `L${-me.streak}` : '-';
     const income = me.income ? ` <span class="dim">(+${me.income.base} +${me.income.interest}int +${me.income.streak}str)</span>` : '';
     const head = tft.stage === 'plan'
-      ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  ready: you ${me.ready ? '<span class="ok">✔</span>' : '✘'}  remote ${opp.ready ? '<span class="ok">✔</span>' : '✘'}`
+      ? `stage=${tft.round}${tft.suddenDeath ? ' (sudden-death)' : ''} <span class="dim">${tft.roundType}</span>  ready: you ${me.ready ? '<span class="ok">✔</span>' : '✘'}  ${(tft.standings?.length ?? 0) > 2 ? `all ${tft.standings.filter((entry) => !entry.out && entry.ready).length}/${tft.standings.filter((entry) => !entry.out).length}` : `remote ${opp.ready ? '<span class="ok">✔</span>' : '✘'}`}`
       : tft.stage === 'combat' ? `stage=${tft.round} <span class="dim">${tft.roundType}</span>  running` : '';
     return `<span class="prompt">$</span> gw status${' '.repeat(26)}${head}
-  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/${me.maxHp ?? 70}</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/${opp.maxHp ?? 70}</span> <span class="dim">(${esc(opp.name)})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}<span class="dim"> team ${me.units.filter((unit) => /^[ab]/.test(unit.pos)).length}/${me.cap ?? me.level}</span>${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
+  hp: <span class="${me.hp <= 20 ? 'err' : 'ok'}">${me.hp}/${me.maxHp ?? 70}</span>   remote.hp: <span class="${opp.hp <= 20 ? 'err' : 'ok'}">${opp.hp}/${opp.maxHp ?? 70}</span> <span class="dim">(${esc(opp.name)}${opp.ghost ? ', ghost' : ''})</span>   gold: <span class="gold">${me.gold}</span>${income}   lvl: ${me.level}<span class="dim"> team ${me.units.filter((unit) => /^[ab]/.test(unit.pos)).length}/${me.cap ?? me.level}</span>${me.xpNeeded ? ` <span class="dim">(${me.xp}/${me.xpNeeded}xp)</span>` : ''}   streak: ${streak}`;
   };
 
   const summaryLine = (tft) => {
@@ -426,12 +435,28 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     return `\n<span class="dim"># comments</span>\n${recent.map((message) => `<span class="dim">[${clock(message.createdAt).slice(0, 5)}]</span> &lt;${esc(message.playerName)}&gt; ${esc(message.text)}`).join('\n')}`;
   };
 
+  const isLobbyMode = (room) => room.gameMode === 'tftrich';
+  const lobbyHp = (count) => (count >= 7 ? 50 : count >= 5 ? 40 : 35);
+
   const lobbyBlock = (room) => {
-    const lines = room.players.map((player) => `  ${player.isSelf ? '→' : ' '} ${esc(pad(player.name, 20))} ${player.ready ? '<span class="ok">ready</span>' : '<span class="dim">waiting</span>'}  <span class="dim">score ${player.score}</span>`);
-    const hint = room.players.length < 2
-      ? `waiting for peer… share code <span class="gold">${esc(room.code)}</span> · press <span class="gold">Y</span> to copy`
-      : 'press <span class="gold">R</span> or type <span class="gold">ready</span> to start';
+    const rich = isLobbyMode(room);
+    const lines = room.players.map((player) => `  ${player.isSelf ? '→' : ' '} ${esc(pad(player.name, 20))} ${player.ready || (rich && player.isBot) ? '<span class="ok">ready</span>' : '<span class="dim">waiting</span>'}  <span class="dim">score ${player.score}</span>`);
+    const share = `share code <span class="gold">${esc(room.code)}</span> · press <span class="gold">Y</span> to copy`;
+    const start = 'press <span class="gold">R</span> or type <span class="gold">ready</span> to start';
+    let hint = room.players.length < 2 ? `waiting for peer… ${share}` : start;
+    if (rich) {
+      hint = `slots ${room.players.length}/8 · hp ${lobbyHp(Math.max(2, room.players.length))} each  <span class="dim">(≤4: 35 · 5-6: 40 · 7-8: 50)</span>\n  ${share}\n  add a bot: <span class="gold">1</span> easy  <span class="gold">2</span> normal  <span class="gold">3</span> hard · <span class="gold">0</span> remove last bot\n  ${room.players.length < 2 ? '<span class="dim">need at least 2 players</span>' : `${start} <span class="dim">(starts when every human is ready)</span>`}`;
+    }
     return `<span class="prompt">$</span> gw session status ${esc(room.code)}\n${lines.join('\n')}\n\n  ${hint}`;
+  };
+
+  const standingsBlock = (tft) => {
+    if ((tft.standings?.length ?? 0) <= 2) return '';
+    const rows = tft.standings.map((entry, index) => {
+      const row = `  ${index + 1}. ${esc(pad(entry.name, 22))} ${entry.out ? 'out' : `hp ${String(entry.hp).padStart(2)}  lv ${entry.level}${tft.stage === 'plan' ? (entry.ready ? '  ✔' : '') : ''}`}`;
+      return entry.out ? `<span class="dim">${row}</span>` : entry.isSelf ? `<span class="gold">${row}</span>` : row;
+    });
+    return `\n\n<span class="prompt">$</span> gw peers\n${rows.join('\n')}`;
   };
 
   const initBlock = (tft) => {
@@ -439,14 +464,18 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     const left = mmss(tft.phaseEndsAt - (Date.now() - local.receivedAt + tft.serverNow));
     const options = init?.options.map((option, index) => {
       const info = tft.set[option.id];
-      return `  [${index + 1}] <span class="${costClass(info.c)}">${esc(pad(info.n, 12))}</span> $${info.c}  <span class="dim">${esc(info.t.join(' · '))}</span>  + ${esc(getItemName(option.item))}`;
+      return `  [${(index + 1) % 10}] <span class="${costClass(info.c)}">${esc(pad(info.n, 12))}</span> $${info.c}  <span class="dim">${esc(info.t.join(' · '))}</span>  + ${esc(getItemName(option.item))}`;
     }).join('\n') ?? '';
-    return `<span class="prompt">$</span> gw init --pick${' '.repeat(24)}${left}\n  ${init?.myTurn ? '<span class="ok">your pick</span> — press 1-' + (init.options.length) : `<span class="dim">waiting for ${esc(init?.pickerName ?? '')}…</span>`}\n${options}`;
+    return `<span class="prompt">$</span> gw init --pick${' '.repeat(24)}${left}\n  ${init?.myTurn ? '<span class="ok">your pick</span> — press ' + (init.options.length > 9 ? '1-9, 0' : `1-${init.options.length}`) : `<span class="dim">waiting for ${esc(init?.pickerName ?? '')}…</span>`}\n${options}`;
   };
 
   const finishedBlock = (room) => {
     const winner = room.players.find((player) => player.id === room.winnerId);
     const self = room.players.find((player) => player.isSelf);
+    if (isLobbyMode(room)) {
+      const ranking = (room.tft?.standings ?? []).slice().sort((first, second) => Number(first.out) - Number(second.out));
+      return `<span class="${winner?.isSelf ? 'ok' : 'err'}">session ${esc(room.code)} closed: ${esc(winner?.name ?? ranking[0]?.name ?? '?')} wins</span>\n${ranking.map((entry, index) => `  #${index + 1} ${esc(entry.name)}${entry.isSelf ? ' <span class="gold">← you</span>' : ''}`).join('\n')}\n\n  press <span class="gold">R</span> or type <span class="gold">rematch</span> for another session`;
+    }
     return `<span class="${winner?.isSelf ? 'ok' : 'err'}">session ${esc(room.code)} closed: ${esc(winner?.name ?? '?')} wins</span>\n  score ${room.players.map((player) => `${esc(player.name)} ${player.score}`).join(' – ')}\n\n  press <span class="gold">R</span> or type <span class="gold">rematch</span> for another session${self ? '' : ''}`;
   };
 
@@ -462,11 +491,12 @@ export function createTerminal({ socket, getRoom, applyRoom, getItemName: baseIt
     else if (room.phase === 'finished') body = finishedBlock(room);
     else if (!tft) body = '<span class="dim">loading…</span>';
     else if (tft.stage === 'init') body = initBlock(tft);
-    else if (tft.stage === 'combat') body = `${statusBlock(tft, room)}\n\n${combatBlock(tft)}`;
+    else if (tft.me?.out) body = `<span class="err">✘ you were eliminated</span> <span class="dim">· spectating · type exit to leave</span>${standingsBlock(tft)}${tft.stage === 'combat' ? `\n\n${combatBlock(tft)}` : ''}`;
+    else if (tft.stage === 'combat') body = `${statusBlock(tft, room)}\n\n${combatBlock(tft)}${standingsBlock(tft)}`;
     else if (local.detail && tft.stage === 'plan') body = lastFightBlock();
     else {
       const cursorUnit = unitAt(cellAt(local.cursor));
-      body = `${summaryLine(tft)}${statusBlock(tft, room)}\n  <span class="dim">fight starts when both players press R · [Tab] last job log</span>\n\n  board${local.held ? `  <span class="warn">holding ${esc(local.held)} → Enter on target</span>` : ''}\n${boardBlock(tft.me, tft.set, true)}\n${detailLine(cursorUnit, tft.set)}\n  traits  ${traitLine(tft.me.traits)}\n${itemsLine(tft)}\n\n${shopBlock(tft)}`;
+      body = `${summaryLine(tft)}${statusBlock(tft, room)}\n  <span class="dim">fight starts when every player presses R · [Tab] last job log</span>\n\n  board${local.held ? `  <span class="warn">holding ${esc(local.held)} → Enter on target</span>` : ''}\n${boardBlock(tft.me, tft.set, true)}\n${detailLine(cursorUnit, tft.set)}\n  traits  ${traitLine(tft.me.traits)}\n${itemsLine(tft)}\n\n${shopBlock(tft)}${standingsBlock(tft)}`;
     }
     view.innerHTML = `${header(room)}${body}${messagesBlock()}${chatBlock(room)}`;
   }

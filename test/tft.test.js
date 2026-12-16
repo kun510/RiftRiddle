@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createBattleData } from '../src/battle.js';
 import {
-  MAX_LEVEL, POOL_COPIES, refreshShop, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
+  MAX_LEVEL, POOL_COPIES, aliveIds, refreshShop, richHp, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
   startCombat, startInit,
 } from '../src/tft.js';
 
@@ -266,4 +266,33 @@ test('a 3-star 5-cost champion crushes a strong board; shops refill when a tier 
   dup.players.a.items.push('dup');
   assert.ok(act(dup, 'a', { type: 'item', item: dup.players.a.items.indexOf('dup') + 1, target: 'b3' }).ok);
   assert.equal(dup.players.a.units.filter((unit) => unit.id === id).length, 2);
+});
+
+test('an 8-player Rich lobby: hp scales, pairs avoid rematches, the game ends with one winner', () => {
+  assert.deepEqual([2, 4, 5, 6, 7, 8].map(richHp), [35, 35, 40, 40, 50, 50]);
+  for (const count of [3, 5, 8]) {
+    const ids = Array.from({ length: count }, (_, index) => `p${index}`);
+    const tft = createTft(set, ids, seededRandom(count), { rich: true });
+    tft.seed = `lobby${count}`;
+    startInit(tft);
+    assert.equal(tft.init.options.length, Math.max(4, count + 2));
+    for (const id of tft.init.order) assert.ok(pickInit(tft, id, 0).ok);
+    const lastMet = new Map();
+    for (let round = 0; round < 200 && tft.stage !== 'over'; round += 1) {
+      beginRound(tft);
+      const alive = aliveIds(tft);
+      if (tft.pairs.length) {
+        const fighting = tft.pairs.flatMap((pair) => (pair.ghost ? [pair.a] : [pair.a, pair.b]));
+        assert.deepEqual([...fighting].sort(), [...alive].sort(), 'everyone alive fights once');
+        if (alive.length === 8) for (const pair of tft.pairs) assert.notEqual(lastMet.get(pair.a), pair.b, 'no immediate rematch');
+        for (const pair of tft.pairs) { lastMet.set(pair.a, pair.b); lastMet.set(pair.b, pair.a); }
+      }
+      startCombat(tft, data);
+      finishCombat(tft);
+    }
+    assert.equal(tft.stage, 'over');
+    assert.equal(aliveIds(tft).length, 1);
+    assert.equal(tft.placements[0], tft.over.winner);
+    assert.equal(new Set(tft.placements).size, count);
+  }
 });
