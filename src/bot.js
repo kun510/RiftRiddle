@@ -119,7 +119,9 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   const player = tft.players[scoreId];
   const { set } = tft;
   memo.actions = (memo.actions ?? 0) + 1;
-  if (memo.actions > 30) return null;
+  // In Rich both real bots chase expensive champions: the challenger rushes level 9, the normal bot climbs steadily.
+  const rush = level !== 'easy' && tft.rich;
+  if (memo.actions > (rush ? 80 : level === 'normal' ? 40 : 30)) return null;
   const stage = Number(roundInfo(tft.round).id[0]);
   const taken = new Set(player.units.map((unit) => unit.pos));
   const board = boardUnits(player);
@@ -178,7 +180,15 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
     const cell = [...ROW_ORDER[row], ...ROW_ORDER[row === 'a' ? 'b' : 'a']].find((candidate) => !taken.has(candidate));
     if (cell) return { type: 'move', from: unit.pos, to: cell };
   }
-  if (level === 'hard') {
+  // swap a clearly better champion from the bench onto a full board
+  const worth = (unit) => cost(unit.id) ** 2 * [0, 1, 2.6, 7][unit.star];
+  if (!rush && boardSlots <= 0) {
+    const weakest = [...board].sort((first, second) => worth(first) - worth(second))[0];
+    const onBoard = new Set(board.map((unit) => unit.id));
+    const upgrade = [...bench].sort((first, second) => worth(second) - worth(first)).find((unit) => !onBoard.has(unit.id));
+    if (weakest && upgrade && worth(upgrade) > worth(weakest) * 1.5) return { type: 'move', from: upgrade.pos, to: weakest.pos };
+  }
+  {
     // line units up: tanks and fighters in front, damage dealers behind
     for (const unit of board) {
       const want = rowOf(set, unit.id);
@@ -188,9 +198,15 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
     }
   }
 
+  if (rush) return richChallengerAction({
+    tft, player, board, bench, hasSpace, boardSlots, shop, cost, memo,
+    // the challenger goes straight to 9; the normal bot reaches it around round 8 and digs less
+    targetLevel: level === 'hard' ? 9 : Math.min(9, 4 + Math.floor(tft.round * 0.7)), maxRerolls: level === 'hard' ? 12 : 3,
+  });
+
   const counts = {};
   for (const unit of board) for (const trait of set.units[unit.id].traits) counts[trait] = (counts[trait] ?? 0) + 1;
-  const reserve = level === 'hard' ? (stage <= 1 ? 0 : stage === 2 ? 20 : stage === 3 ? 10 : 0) : 0;
+  const reserve = stage === 2 ? (level === 'hard' ? 20 : 10) : stage === 3 && level === 'hard' ? 10 : 0;
   const scoreOf = (id) => {
     const owned = player.units.filter((unit) => unit.id === id && unit.star === 1).length;
     const synergy = set.units[id].traits.reduce((sum, trait) => sum + (counts[trait] ? 1 : 0), 0);
@@ -204,9 +220,9 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
     .sort((first, second) => second.score - first.score);
   if (wanted.length) return { type: 'buy', slot: wanted[0].slot };
 
-  const targetLevel = level === 'hard' ? Math.min(9, 3 + Math.floor(tft.round / 3)) : Math.min(9, 2 + Math.floor(tft.round / 4));
-  if (player.level < targetLevel && player.gold - 4 >= reserve && stage >= (level === 'hard' ? 1 : 2)) return { type: 'xp' };
-  if (level === 'hard' && player.gold - 2 >= reserve + 10 && (memo.rerolls ?? 0) < 3 && player.level >= 4) {
+  const targetLevel = level === 'hard' ? Math.min(9, 3 + Math.floor(tft.round / 3)) : Math.min(9, 3 + Math.floor(tft.round / 4));
+  if (player.level < targetLevel && player.gold - 4 >= reserve && stage >= 1) return { type: 'xp' };
+  if (player.gold - 2 >= reserve + 10 && (memo.rerolls ?? 0) < (level === 'hard' ? 3 : 1) && player.level >= (level === 'hard' ? 4 : 5)) {
     memo.rerolls = (memo.rerolls ?? 0) + 1;
     return { type: 'roll' };
   }
@@ -214,6 +230,39 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   if (!hasSpace && bench.length) {
     const junk = [...bench].sort((first, second) => cost(first.id) * first.star - cost(second.id) * second.star)[0];
     if (junk.star === 1) return { type: 'sell', target: junk.pos };
+  }
+  return null;
+}
+
+// Level 9 first, then dig for 5-cost champions and keep swapping the weakest board unit out for them.
+function richChallengerAction({ tft, player, board, bench, hasSpace, boardSlots, shop, cost, memo, targetLevel, maxRerolls }) {
+  if (player.level < targetLevel && player.gold >= 4) return { type: 'xp', times: targetLevel === 9 && maxRerolls > 3 ? Math.floor(player.gold / 4) : 1 };
+  const worth = (unit) => cost(unit.id) ** 2 * [0, 1, 2.6, 7][unit.star];
+  const weakest = [...board].sort((first, second) => worth(first) - worth(second))[0];
+  const strongest = [...bench].sort((first, second) => worth(second) - worth(first))[0];
+  const onBoard = new Set(board.map((unit) => unit.id));
+  // a second copy on the board adds no trait, so only swap in champions the board does not have yet
+  const upgrade = [...bench].sort((first, second) => worth(second) - worth(first)).find((unit) => !onBoard.has(unit.id));
+  if (boardSlots <= 0 && weakest && upgrade && worth(upgrade) > worth(weakest)) return { type: 'move', from: upgrade.pos, to: weakest.pos };
+
+  const copies = (id) => player.units.filter((unit) => unit.id === id && unit.star === 1).length;
+  const wanted = shop
+    .filter((entry) => cost(entry.id) <= player.gold)
+    .map((entry) => ({ ...entry, merge: copies(entry.id) >= 2, owned: player.units.some((unit) => unit.id === entry.id) }))
+    // 5-costs always; 4-costs as pairs or to complete the board; anything while the board has holes
+    .filter((entry) => (entry.merge || hasSpace)
+      && (cost(entry.id) === 5 || (cost(entry.id) === 4 && (entry.owned || player.units.length < 12)) || entry.merge
+        || (boardSlots > 0 && !strongest)))
+    .sort((first, second) => Number(second.merge) - Number(first.merge) || cost(second.id) - cost(first.id));
+  if (wanted.length) return { type: 'buy', slot: wanted[0].slot };
+
+  if (!hasSpace && bench.length) {
+    const junk = [...bench].sort((first, second) => worth(first) - worth(second))[0];
+    if (cost(junk.id) < 5) return { type: 'sell', target: junk.pos };
+  }
+  if (player.level >= targetLevel && player.gold >= 12 && (memo.rerolls ?? 0) < maxRerolls && tft.round > 0) {
+    memo.rerolls = (memo.rerolls ?? 0) + 1;
+    return { type: 'roll' };
   }
   return null;
 }

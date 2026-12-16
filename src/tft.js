@@ -417,8 +417,13 @@ export function act(tft, scoreId, action) {
     case 'xp': {
       if (player.level >= MAX_LEVEL) return fail('Đã đạt cấp tối đa.');
       if (player.gold < XP_COST) return fail(`Không đủ vàng (cần ${XP_COST}).`);
-      player.gold -= XP_COST;
-      addXp(player, XP_PER_BUY);
+      // `times` buys several packs in one go (used by bots), never past the gold or the level cap
+      let times = Math.max(1, Math.floor(Number(action.times) || 1));
+      do {
+        player.gold -= XP_COST;
+        addXp(player, XP_PER_BUY);
+        times -= 1;
+      } while (times > 0 && player.gold >= XP_COST && player.level < MAX_LEVEL);
       return { ok: true, message: `level ${player.level} (+${XP_PER_BUY}xp)` };
     }
     case 'lock':

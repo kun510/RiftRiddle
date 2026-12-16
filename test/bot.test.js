@@ -87,3 +87,27 @@ test('bots play a whole TFT game against each other using only legal actions', (
   assert.equal(tft.stage, 'over');
   assert.ok(failures <= total * 0.1, `${failures}/${total} actions were rejected`);
 });
+
+test('the Rich challenger reaches level 9 early and fields 5-cost champions', () => {
+  const tft = createTft(set, ['a', 'b'], seededRandom(11), { rich: true });
+  tft.seed = 'rush';
+  startInit(tft);
+  for (const id of tft.init.order) pickInit(tft, id, 0);
+  const rand = seededRandom('rush');
+  const report = [];
+  for (let round = 0; round < 10 && tft.stage !== 'over'; round += 1) {
+    beginRound(tft);
+    for (const [id, level] of [['a', 'hard'], ['b', 'normal']]) {
+      const memo = {};
+      for (let step = 0; step < 120; step += 1) {
+        const action = chooseTftAction(tft, id, level, rand, memo);
+        if (!action || !act(tft, id, action).ok) break;
+      }
+    }
+    report.push({ level: tft.players.a.level, five: tft.players.a.units.filter((unit) => /^[ab]/.test(unit.pos) && set.units[unit.id].cost === 5).length });
+    startCombat(tft, data);
+    finishCombat(tft);
+  }
+  assert.ok(report[1].level === 9, `level by round 2: ${report[1].level}`);
+  assert.ok(report[5].five >= 3, `5-costs by round 6: ${JSON.stringify(report)}`);
+});
