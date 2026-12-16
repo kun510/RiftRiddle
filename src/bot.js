@@ -114,8 +114,21 @@ const rowOf = (set, id) => {
 };
 const ROW_ORDER = { a: ['a3', 'a2', 'a4', 'a1', 'a5'], b: ['b3', 'b2', 'b4', 'b1', 'b5', 'c3', 'c2', 'c4', 'c1', 'c5'] };
 
+// Fairness with the humans sharing the pool: all bots together hold at most 3 of the 9 copies of a 5-cost
+// champion (6 stay for people) - enough for one 2-star - and one bot buys only a few 5-costs a round.
+// Only one bot collects a given champion, so the 3 copies are not scattered. An eliminated bot's copies go
+// back to the pool.
+export const BOT_FIVE_CAP = 3;
+export const BOT_FIVE_PER_ROUND = { easy: 1, normal: 1, hard: 2 };
+
 // Returns the next action for the plan phase, or null when the bot is done (it then readies up).
 export function chooseTftAction(tft, scoreId, level, rand, memo) {
+  const action = planAction(tft, scoreId, level, rand, memo);
+  if (action?.type === 'buy' && tft.set.units[tft.players[scoreId].shop[action.slot - 1]]?.cost === 5) memo.fives = (memo.fives ?? 0) + 1;
+  return action;
+}
+
+function planAction(tft, scoreId, level, rand, memo) {
   const player = tft.players[scoreId];
   const { set } = tft;
   memo.actions = (memo.actions ?? 0) + 1;
@@ -128,21 +141,30 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
   const bench = player.units.filter((unit) => BENCH_CELLS.includes(unit.pos));
   const boardSlots = boardCap(player) - board.length;
   const hasSpace = boardSlots > 0 || BENCH_CELLS.some((cell) => !taken.has(cell));
-  const shop = player.shop.map((id, index) => ({ id, slot: index + 1 })).filter((entry) => entry.id);
   const cost = (id) => set.units[id].cost;
+  const heldByBots = (id) => (memo.botIds ?? [scoreId]).reduce((sum, botId) => sum
+    + (tft.players[botId]?.units ?? []).reduce((copies, unit) => copies + (unit.id === id ? 3 ** (unit.star - 1) : 0), 0), 0);
+  const mayTake = (id) => {
+    const own = player.units.reduce((copies, unit) => copies + (unit.id === id ? 3 ** (unit.star - 1) : 0), 0);
+    return heldByBots(id) === own && own < BOT_FIVE_CAP; // no other bot is collecting it, and there is room
+  };
+  const shop = player.shop.map((id, index) => ({ id, slot: index + 1 })).filter((entry) => entry.id
+    && (cost(entry.id) < 5 || (mayTake(entry.id) && (memo.fives ?? 0) < BOT_FIVE_PER_ROUND[level])));
 
   const gearIndex = player.items.findIndex((item) => !isSpecialItem(item)) + 1;
   const dupIndex = player.items.indexOf('dup') + 1;
   const shovelIndex = player.items.indexOf('shovel') + 1;
   const shovelHost = () => player.units.find((unit) => unit.items.length < itemSlots(unit));
   const copyBest = () => {
-    const best = [...player.units].sort((first, second) => cost(second.id) * second.star - cost(first.id) * first.star)[0];
+    // a duplicator must not take the bots past their share of a 5-cost either
+    const best = player.units.filter((unit) => cost(unit.id) < 5 || mayTake(unit.id))
+      .sort((first, second) => cost(second.id) * second.star - cost(first.id) * first.star)[0];
     return best ? { type: 'item', item: dupIndex, target: best.pos } : null;
   };
 
   if (level === 'easy') {
     if (shovelIndex && shovelHost()) return { type: 'item', item: shovelIndex, target: shovelHost().pos };
-    if (dupIndex && hasSpace && rand() < 0.5) return copyBest();
+    if (dupIndex && hasSpace && rand() < 0.5 && copyBest()) return copyBest();
     if (gearIndex && rand() < 0.35) {
       const open = player.units.filter((unit) => unit.items.length < itemSlots(unit));
       if (open.length) return { type: 'item', item: gearIndex, target: pickOne(open, rand).pos };
@@ -155,7 +177,7 @@ export function chooseTftAction(tft, scoreId, level, rand, memo) {
 
   // equip every item on the units that matter most
   if (shovelIndex && shovelHost()) return { type: 'item', item: shovelIndex, target: shovelHost().pos };
-  if (dupIndex && hasSpace) return copyBest();
+  if (dupIndex && hasSpace && copyBest()) return copyBest();
   const panIndex = player.items.indexOf('pan') + 1;
   if (panIndex) {
     const full = player.units.find((unit) => !unit.pans && unit.items.length >= 3);

@@ -1761,6 +1761,8 @@ io.on('connection', registerSocket);
 
 // ---------- Computer opponent ----------
 
+const BOT_HEAD_START_MS = 12000;
+
 // The bot owns a stand-in socket wired to the very same handlers, so everything it does goes
 // through the normal validation and broadcasts. It never touches the network.
 function addBot(room, level) {
@@ -1908,8 +1910,13 @@ async function botAct(room, bot) {
     if (bot.memoRound !== tft.round) {
       bot.memoRound = tft.round;
       bot.memo = {};
+      bot.holdUntil = Date.now() + BOT_HEAD_START_MS;
     }
     if (tft.players[me.scoreId].ready) return false;
+    // Humans shop first: bots wait a few seconds, unless every living human has already pressed ready.
+    bot.memo.botIds = [...room.bots.keys()].map((id) => room.players.get(id)?.scoreId);
+    const humansShopping = aliveIds(tft).some((scoreId) => !bot.memo.botIds.includes(scoreId) && !tft.players[scoreId].ready);
+    if (humansShopping && Date.now() < bot.holdUntil) return false;
     const action = chooseTftAction(tft, me.scoreId, level, rand, bot.memo);
     if (action) {
       const result = await call('tft:act', action);

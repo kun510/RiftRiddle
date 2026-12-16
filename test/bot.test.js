@@ -111,3 +111,31 @@ test('the Rich challenger reaches level 9 early and fields 5-cost champions', ()
   assert.ok(report[1].level === 9, `level by round 2: ${report[1].level}`);
   assert.ok(report[5].five >= 3, `5-costs by round 6: ${JSON.stringify(report)}`);
 });
+
+test('bots together never take more than 3 copies, but can still 2-star one of a 5-cost champion', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  const tft = createTft(set, [...ids, 'human'], seededRandom(21), { rich: true });
+  tft.seed = 'fair';
+  startInit(tft);
+  for (const id of tft.init.order) pickInit(tft, id, 0);
+  const rand = seededRandom('fair');
+  let twoStar = false;
+  for (let round = 0; round < 14 && tft.stage !== 'over'; round += 1) {
+    beginRound(tft);
+    for (const id of ids.filter((candidate) => !tft.players[candidate].out)) {
+      const memo = { botIds: ids };
+      for (let step = 0; step < 120; step += 1) {
+        const action = chooseTftAction(tft, id, 'hard', rand, memo);
+        if (!action || !act(tft, id, action).ok) break;
+      }
+    }
+    for (const champion of set.ids.filter((id) => set.units[id].cost === 5)) {
+      const held = ids.reduce((sum, id) => sum + tft.players[id].units.filter((unit) => unit.id === champion).reduce((copies, unit) => copies + 3 ** (unit.star - 1), 0), 0);
+      assert.ok(held <= 3, `${champion}: bots hold ${held}`);
+    }
+    twoStar ||= ids.some((id) => tft.players[id].units.some((unit) => unit.star >= 2 && set.units[unit.id].cost === 5));
+    startCombat(tft, data);
+    finishCombat(tft);
+  }
+  assert.ok(twoStar, 'a bot reaches a 2-star 5-cost');
+});

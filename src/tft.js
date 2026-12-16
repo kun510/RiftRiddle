@@ -32,8 +32,6 @@ export const SHOVEL = 'shovel'; // special loot: while a champion holds it the t
 export const shovelsOn = (player) => player.units.reduce((sum, unit) => sum + unit.items.filter((item) => item === SHOVEL).length, 0);
 export const hasThirdRow = (player) => shovelsOn(player) > 0;
 export const boardCap = (player) => Math.min(CELLS.length, player.level + shovelsOn(player));
-const SHOVEL_CHANCE = 0.05;
-const MAX_SHOVELS = 2;
 export const PAN = 'pan'; // special loot: +1 item slot on a champion (once per champion)
 export const EMBLEM = 'emb:'; // special loot 'emb:<Trait>': gives the champion that trait, uses an item slot
 export const itemSlots = (unit) => MAX_ITEMS_PER_UNIT + (unit.pans ?? 0);
@@ -43,15 +41,16 @@ export const COLUMNS = 5;
 export const CELLS = ROWS.flatMap((row) => Array.from({ length: COLUMNS }, (_, index) => `${row}${index + 1}`));
 export const BENCH_CELLS = Array.from({ length: BENCH_SIZE }, (_, index) => `z${index + 1}`);
 
-// 3 PvE rounds, then stages of 5 PvP + 1 PvE; stage 4 is PvP only. Past the end it is sudden death.
+// Like TFT: stage 1 is three monster rounds, and every later stage is five fights against players followed by a
+// monster round. From stage 5 on the game is in sudden death (heavier damage) and keeps the same pattern.
 export const SCHEDULE = [
-  ...['1-1', '1-2', '1-3'].map((id, index) => ({ id, type: 'pve', plan: 15, loot: index === 0 ? 1 : index === 1 ? 1 : 2 })),
-  ...[2, 3].flatMap((stage) => [
+  ...['1-1', '1-2', '1-3'].map((id, index) => ({ id, type: 'pve', plan: 15, loot: index === 2 ? 2 : 1 })),
+  ...[2, 3, 4].flatMap((stage) => [
     ...[1, 2, 3, 4, 5].map((n) => ({ id: `${stage}-${n}`, type: 'pvp', plan: 25 })),
     { id: `${stage}-6`, type: 'pve', plan: 25, loot: 2 },
   ]),
-  ...[1, 2, 3, 4, 5, 6].map((n) => ({ id: `4-${n}`, type: 'pvp', plan: 25 })),
 ];
+
 
 export const TRAIT_EFFECTS = {
   // region traits
@@ -129,7 +128,13 @@ export function createTft(set, scoreIds, rand = Math.random, options = {}) {
   return { set, pool, players, rich, scoreIds: [...scoreIds], pairs: [], placements: [], round: -1, stage: 'init', rand, init: null, combat: null, over: null };
 }
 
-export const roundInfo = (round) => SCHEDULE[round] ?? { id: `5-${round - SCHEDULE.length + 1}`, type: 'pvp', plan: 20, suddenDeath: round - SCHEDULE.length + 1 };
+export function roundInfo(round) {
+  if (SCHEDULE[round]) return SCHEDULE[round];
+  const past = round - SCHEDULE.length;
+  const id = `${5 + Math.floor(past / 6)}-${(past % 6) + 1}`;
+  if (past % 6 === 5) return { id, type: 'pve', plan: 20, loot: 2 };
+  return { id, type: 'pvp', plan: 20, suddenDeath: past - Math.floor(past / 6) + 1 };
+}
 
 export const aliveIds = (tft) => tft.scoreIds.filter((scoreId) => !tft.players[scoreId].out);
 
@@ -618,14 +623,18 @@ const PVE_TABLE = [
   { count: 4, hp: 1800, auto: 90, armor: 48 },
 ];
 
+// The monsters of each stage, as in TFT.
+const MONSTERS = { 1: 'Minion', 2: 'Krug', 3: 'Wolf', 4: 'Raptor', 5: 'Dragon' };
+
 function monsterTeam(round, pveIndex, scale = 1) {
+  const monster = MONSTERS[Number(roundInfo(round).id.split('-')[0])] ?? 'Herald';
   const row = PVE_TABLE[pveIndex] ?? (() => {
     const extra = pveIndex - PVE_TABLE.length + 1;
     const last = PVE_TABLE.at(-1);
     return { count: Math.min(6, last.count + extra), hp: last.hp * (1 + 0.5 * extra), auto: last.auto * (1 + 0.4 * extra), armor: last.armor + 8 * extra };
   })();
   return Array.from({ length: row.count }, (_, index) => ({
-    id: 'monster', side: 1, name: ['Krug', 'Gromp', 'Raptor', 'Wolf', 'Murk', 'Scuttle'][index % 6],
+    id: 'monster', side: 1, name: `${monster} ${index + 1}`,
     pos: `${index < 3 ? 'a' : 'b'}${(index % 3) + 2}`, row: index < 3 ? 'a' : 'b', col: (index % 3) + 2,
     hp: row.hp * scale, maxHp: row.hp * scale, armor: row.armor, mr: row.armor,
     auto: row.auto * scale, spell: 0, interval: 99, clock: 0, ranged: false, assassin: false, aoe: false, physical: true, pen: 0, alive: true,
@@ -734,7 +743,7 @@ export function simulateFight(sides, seed) {
 }
 
 export function pveIndexOf(round) {
-  return SCHEDULE.slice(0, round + 1).filter((info) => info.type === 'pve').length - 1;
+  return Array.from({ length: round + 1 }, (_, index) => roundInfo(index)).filter((info) => info.type === 'pve').length - 1;
 }
 
 // Locks every board and runs the round's fights. tft.combat.fights holds what each player watches.
@@ -782,16 +791,26 @@ export function startCombat(tft, data) {
   return tft.combat;
 }
 
-const DUPLICATOR_CHANCE = 0.07;
-const PAN_CHANCE = 0.05;
+// The rare drops: chance per loot item, and how many one player can receive in a whole game.
+export const RARE_DROPS = {
+  [SHOVEL]: { chance: 0.02, max: 2 },
+  [PAN]: { chance: 0.02, max: 1 },
+  [DUPLICATOR]: { chance: 0.03, max: 2 },
+};
 const EMBLEM_CHANCE = 0.1;
 const lootDrop = (tft, player) => {
-  const roll = tft.rand();
-  const shovels = shovelsOn(player) + player.items.filter((item) => item === SHOVEL).length;
-  if (shovels < MAX_SHOVELS && tft.rand() < SHOVEL_CHANCE) return SHOVEL;
-  if (roll < PAN_CHANCE) return PAN;
-  if (roll < PAN_CHANCE + EMBLEM_CHANCE) return `${EMBLEM}${pickOne(Object.keys(TRAIT_EFFECTS), tft.rand)}`;
-  if (roll < PAN_CHANCE + EMBLEM_CHANCE + DUPLICATOR_CHANCE) return DUPLICATOR;
+  let roll = tft.rand();
+  for (const [item, rare] of Object.entries(RARE_DROPS)) {
+    if (roll < rare.chance) {
+      // the count includes used ones; past the limit the roll gives an ordinary item instead
+      player.dropped ??= {};
+      if ((player.dropped[item] ?? 0) >= rare.max) return pickOne(tft.set.loot, tft.rand);
+      player.dropped[item] = (player.dropped[item] ?? 0) + 1;
+      return item;
+    }
+    roll -= rare.chance;
+  }
+  if (roll < EMBLEM_CHANCE) return `${EMBLEM}${pickOne(Object.keys(TRAIT_EFFECTS), tft.rand)}`;
   return pickOne(tft.set.loot, tft.rand);
 };
 
@@ -853,7 +872,7 @@ export function finishCombat(tft) {
           player.streak = player.streak > 0 ? player.streak + 1 : 1;
         } else {
           const survivors = fight.survivors[1 - side];
-          const stage = Number(info.id[0]);
+          const stage = Number(info.id.split('-')[0]);
           const base = info.suddenDeath ? 5 + info.suddenDeath * 3 : stage === 2 ? 2 : stage === 3 ? 3 : 5;
           let damage = base + survivors;
           if (tft.rich) damage = Math.min(RICH.maxDamage, Math.max(RICH.minDamage, Math.ceil(survivors / 2)));

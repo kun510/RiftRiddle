@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createBattleData } from '../src/battle.js';
 import {
-  MAX_LEVEL, POOL_COPIES, aliveIds, refreshShop, richHp, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
+  MAX_LEVEL, POOL_COPIES, RARE_DROPS, aliveIds, forfeit, roundInfo, refreshShop, richHp, SCHEDULE, boardCap, TRAIT_EFFECTS, act, unitTraits, activeTraits, autoArrange, beginRound, boardUnits, buildSet, createTft, finishCombat, pickInit, seededRandom,
   startCombat, startInit,
 } from '../src/tft.js';
 
@@ -295,4 +295,42 @@ test('an 8-player Rich lobby: hp scales, pairs avoid rematches, the game ends wi
     assert.equal(tft.placements[0], tft.over.winner);
     assert.equal(new Set(tft.placements).size, count);
   }
+});
+
+test('an eliminated player returns their champions to the shared pool', () => {
+  const tft = createTft(set, ['a', 'b', 'c'], seededRandom(4), { rich: true });
+  tft.seed = 'back';
+  startInit(tft);
+  for (const id of tft.init.order) pickInit(tft, id, 0);
+  beginRound(tft);
+  tft.players.a.units.push({ uid: 50, id: 'Yasuo', star: 1, items: [], pos: 'z1' }, { uid: 51, id: 'Yasuo', star: 1, items: [], pos: 'z2' });
+  tft.pool.Yasuo -= 2;
+  forfeit(tft, 'a');
+  assert.equal(tft.pool.Yasuo, POOL_COPIES[5]);
+});
+
+test('every stage ends with a monster round, including sudden death', () => {
+  const rounds = Array.from({ length: 33 }, (_, index) => roundInfo(index));
+  assert.deepEqual(rounds.filter((info) => info.type === 'pve').map((info) => info.id), ['1-1', '1-2', '1-3', '2-6', '3-6', '4-6', '5-6', '6-6']);
+  assert.ok(roundInfo(21).suddenDeath >= 1);
+});
+
+test('shovel, pan and duplicator are rare and capped for each player', () => {
+  const totals = { shovel: 0, pan: 0, dup: 0 };
+  let drops = 0;
+  for (let seed = 1; seed <= 300; seed += 1) {
+    const tft = newGame(seed);
+    for (let round = 0; round < 40 && tft.stage !== 'over'; round += 1) {
+      if (round) beginRound(tft);
+      startCombat(tft, data);
+      drops += finishCombat(tft).lootBy.a?.length ?? 0;
+    }
+    for (const [item, rare] of Object.entries(RARE_DROPS)) {
+      const got = tft.players.a.dropped?.[item] ?? 0;
+      assert.ok(got <= rare.max, `${item}: ${got}`);
+      totals[item] += got;
+    }
+    if (seed === 60) break;
+  }
+  for (const [item, count] of Object.entries(totals)) assert.ok(count / drops < 0.06, `${item} rate ${count / drops}`);
 });
